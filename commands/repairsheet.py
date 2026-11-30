@@ -2,6 +2,11 @@
 /repairsheet — turn text "TRUE"/"FALSE" back into real checkboxes and text
 numbers in EP/TP/MP back into numbers, on every player tab.
 
+Also sorts every roster table by rank — LCPL at the top, then PFC, PVT, RCT —
+moving whole rows (formatting included). Tables already in order are left
+alone; tables with banner rows, unknown ranks or merged cells are skipped and
+reported. Turn off with sort_ranks:False.
+
 /repairsheet formatting:True — also restyle player rows that look different
 from the rest of their table (e.g. plain Arial rows at the bottom) to match
 the style most of that table's players have.
@@ -24,8 +29,13 @@ from services import sheets_service as sheets
 def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
     @tree.command(name="repairsheet", description="Fix checkboxes/numbers turned into text; optionally fix row styling")
-    @app_commands.describe(formatting="Also restyle rows that look different from the rest of their table")
-    async def repairsheet_command(interaction: discord.Interaction, formatting: bool = False):
+    @app_commands.describe(
+        formatting="Also restyle rows that look different from the rest of their table",
+        sort_ranks="Sort each table by rank: LCPL, PFC, PVT, RCT (default: on)",
+    )
+    async def repairsheet_command(
+        interaction: discord.Interaction, formatting: bool = False, sort_ranks: bool = True
+    ):
         if not has_required_role(interaction):
             await interaction.response.send_message(
                 "❌ You do not have permission to use this command.", ephemeral=True
@@ -44,6 +54,20 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         total = sum(c for c in fixed.values() if c > 0)
         if not lines:
             lines.append("✅ Checkboxes and numbers are all the right type.")
+
+        if sort_ranks:
+            sorted_any = False
+            for tab, outcomes in (await sheets.repair_rank_order()).items():
+                done = [cell for cell, o in outcomes if o == "sorted"]
+                if done:
+                    sorted_any = True
+                    lines.append(f"↕️ **{tab}** — sorted by rank: table{'s' if len(done) != 1 else ''} at {', '.join(done)}")
+                for cell, o in outcomes:
+                    if o.startswith(("skipped", "failed")):
+                        where = f" table at {cell}" if cell else ""
+                        lines.append(f"⏭️ **{tab}**{where} not sorted — {o.split(': ', 1)[1]}")
+            if not sorted_any:
+                lines.append("↕️ Every table is already in rank order (LCPL → PFC → PVT → RCT).")
 
         if formatting:
             restyled = await sheets.repair_row_formatting()
