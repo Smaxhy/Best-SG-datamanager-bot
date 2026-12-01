@@ -684,89 +684,165 @@ def _section_span(all_values: list[list[str]], section: dict) -> tuple[int, int]
     return min(cols), max(cols)
 
 
-async def _sort_range(ws, start_row: int, end_row: int, start_col: int, end_col: int, sort_col: int) -> None:
+# ── Rank sorting (/sortranks, and automatically after rank changes) ────
+
+SORT_TABS = ("ROOK", "BASTION", "ANCILLARY")
+
+
+def is_sortable_tab(sheet_name: str) -> bool:
+    """Only Rook, Bastion and Ancillary are kept in rank order."""
+    return any(key in sheet_name.upper() for key in SORT_TABS)
+
+
+def _sort_rank_key(value) -> int:
+    """LCPL 0, PFC 1, PVT 2, RCT 3. Unknown ranks (SGT, CPL…) stay above LCPL; blank last."""
+    v = str(value or "").strip().upper()
+    if not v:
+        return 99
+    return RANK_ORDER.get(v, -1)
+
+
+def _rank_column(all_values: list[list], section: dict, player_rows: list[int]) -> int | None:
+    """The RANK header's column, or — if the header is missing — the column just
+    left of USERNAME where most players have a rank like PVT/RCT."""
+    if "RANK" in section["headers"]:
+        return section["headers"]["RANK"]
+    ucol = section["username_col"]
+    for c in range(ucol - 1, max(-1, ucol - 4), -1):
+        hits = sum(1 for r in player_rows
+                   if c < len(all_values[r]) and str(all_values[r][c]).strip().upper() in RANK_ORDER)
+        if player_rows and hits * 2 >= len(player_rows):
+            return c
+    return None
+
+
+async def _formula_columns(ws, rows: list[int], start: int, end: int) -> set[int]:
+    """Columns holding formulas on any of *rows*. Those stay put: a formula moved
+    to another row would still point at its old row."""
+    try:
+        formulas = await ws.get_values(value_render_option=ValueRenderOption.formula)
+    except Exception:
+        return set()
+    cols = set()
+    for r in rows:
+        row = formulas[r] if r < len(formulas) else []
+        for c in range(start, min(end, len(row) - 1) + 1):
+            if isinstance(row[c], str) and row[c].startswith("="):
+                cols.add(c)
+    return cols
+
+
+async def _sort_table(ws, section: dict, all_values: list[list[str]]) -> str | None:
     """
-    Sort rows [start_row, end_row) × cols [start_col, end_col] by *sort_col*
-    (A→Z, blanks last) using Sheets' own sort — the same as Data → Sort range.
-    Cell formatting, dropdowns and checkboxes move with each row.
+    Put a table's players in rank order — LCPL, PFC, PVT, RCT — and close up
+    empty rows, moving each player's WHOLE line (every column of the table:
+    name, lore, points, checkboxes, notes) up together. Players of the same
+    rank keep their current order. Banner rows stay where they are.
+    Caller holds _write_lock.
+
+    Returns "sorted (N rows moved)", "already sorted", "skipped: <why>" or None.
     """
-    ss = await _get_spreadsheet()
-    await ss.batch_update({"requests": [{"sortRange": {
-        "range": {
-            "sheetId": ws.id,
-            "startRowIndex": start_row, "endRowIndex": end_row,
-            "startColumnIndex": start_col, "endColumnIndex": end_col + 1,
-        },
-        "sortSpecs": [{"dimensionIndex": sort_col, "sortOrder": "ASCENDING"}],
-    }}]})
-
-
-async def _rewrite_section_sorted(ws, section: dict, all_values: list[list[str]]) -> str | None:
-    """
-    Sort a section's players by rank (LCPL first, RCT last).
-
-    Uses Sheets' own sort so each player's whole row — values *and* formatting,
-    dropdown chips, checkboxes — moves together. The A→Z order of the rank
-    names is exactly LCPL, PFC, PVT, RCT.
-
-    If that isn't possible (other rank text in the table, or Sheets refuses the
-    sort, e.g. because of merged cells) the table is left exactly as it is.
-    Copying values between rows instead used to leave columns behind and put
-    names next to someone else's data.
-
-    Returns what happened: "sorted", "already sorted", "skipped: <why>",
-    "failed: <why>", or None if there's nothing to sort.
-    """
-    header_row = section["header_row"]
-    username_col = section["username_col"]
-    rank_col = section["headers"].get("RANK")
-
-    player_rows = [
-        row_idx for row_idx, row in _section_rows(all_values, section)
-        if username_col < len(row) and str(row[username_col]).strip()
-    ]
-    if not player_rows or rank_col is None:
+    ucol = section["username_col"]
+    rows = list(_section_rows(all_values, section))
+    player_rows = [r for r, row in rows if ucol < len(row) and str(row[ucol]).strip()]
+    if not player_rows:
         return None
 
-    ranks = {
-        str(all_values[r][rank_col]).strip().upper() if rank_col < len(all_values[r]) else ""
-        for r in player_rows
-    }
-    odd = sorted(ranks - set(RANK_ORDER) - {""})
-    if odd:
-        logger.info("Not sorting section at row %d: non-standard ranks %s.", header_row + 1, odd)
-        return f"skipped: ranks the bot doesn't know ({', '.join(odd)})"
+    rank_col = _rank_column(all_values, section, player_rows)
+    if rank_col is None:
+        return "skipped: couldn't find the rank column"
 
-    # Banner/label rows between players ("LANCE CORPORALS") would get shuffled
-    # in with everyone else — leave such tables in the order they're in.
+    start, end = _section_span(all_values, section)
+    start = min(start, rank_col)
+
+    used = [r for r, row in rows if not _row_is_empty(row, section)]
+    last = used[-1]
     players = set(player_rows)
-    for row_idx, row in _section_rows(all_values, section):
-        if row_idx > player_rows[-1]:
-            break
-        if row_idx not in players and not _row_is_empty(row, section):
-            logger.info("Not sorting section at row %d: non-player row %d inside it.",
-                        header_row + 1, row_idx + 1)
-            return f"skipped: row {row_idx + 1} inside the table isn't a player (banner/label?)"
+    banners = {r for r, row in rows if r <= last and r not in players and not _row_is_empty(row, section)}
+    slots = [r for r in range(section["header_row"] + 1, last + 1) if r not in banners]
 
-    # Already LCPL → PFC → PVT → RCT with no gaps? Then don't touch it at all.
-    keys = [
-        _rank_sort_key(str(all_values[r][rank_col]) if rank_col < len(all_values[r]) else "")
-        for r in player_rows
-    ]
-    no_gaps = player_rows == list(range(header_row + 1, header_row + 1 + len(player_rows)))
-    if no_gaps and keys == sorted(keys):
+    typed = await _read_typed(ws, all_values)
+    keep = await _formula_columns(ws, player_rows, start, end)
+    cols = [c for c in range(start, end + 1) if c not in keep]
+    by_col = {col: key for key, col in section["headers"].items()}
+
+    def cell(r, c):
+        row = typed[r] if r < len(typed) else []
+        return row[c] if c < len(row) else ""
+
+    def blank(c):
+        return False if by_col.get(c) in CHECKBOX_COLUMNS else ""
+
+    def is_blank(v):
+        return v in ("", None, False) or (isinstance(v, str) and not v.strip())
+
+    order = sorted(player_rows, key=lambda r: (_sort_rank_key(cell(r, rank_col)), r))
+    lines = {r: [cell(r, c) for c in cols] for r in player_rows}
+
+    updates, moved = [], []
+    for i, slot in enumerate(slots):
+        new = lines[order[i]] if i < len(order) else [blank(c) for c in cols]
+        old = [cell(slot, c) for c in cols]
+        changed = False
+        for c, o, n in zip(cols, old, new):
+            if o == n or (is_blank(o) and is_blank(n)):
+                continue
+            changed = True
+            updates.append(gspread.Cell(row=slot + 1, col=c + 1, value=_coerce_for_write(by_col.get(c, ""), n)))
+        if changed and i < len(order):
+            moved.append(slot)
+
+    if not updates:
         return "already sorted"
 
-    start_col, end_col = _section_span(all_values, section)
-    try:
-        await _sort_range(ws, header_row + 1, player_rows[-1] + 1, start_col, end_col, rank_col)
-        logger.info("Sorted section at row %d (%d players) with Sheets sort.",
-                    header_row + 1, len(player_rows))
-        return "sorted"
-    except Exception as exc:
-        logger.exception("Sheets sort failed for section at row %d; left in its current order.",
-                         header_row + 1)
-        return f"failed: Google Sheets refused the sort ({exc}) — merged cells in the table?"
+    await ws.update_cells(updates, value_input_option="RAW")
+    logger.info("Sorted table at %s!%s: %d rows moved.", ws.title,
+                _a1(section["header_row"], ucol), len(moved))
+
+    # Formatting stays with the row position; make moved rows match the table
+    if moved:
+        fresh = await ws.get_all_values()
+        await _restyle_rows(ws, section, fresh, only=moved, judge_by_all=True)
+    return f"sorted ({len(moved)} row{'s' if len(moved) != 1 else ''} moved)"
+
+
+async def _sort_table_at(ws, header_row: int, username_col: int) -> str | None:
+    """Re-read *ws* and sort the table whose header is at (header_row, username_col)."""
+    if not is_sortable_tab(ws.title):
+        return None
+    all_values = await ws.get_all_values()
+    for section in _find_table_sections(all_values):
+        if (section["header_row"], section["username_col"]) == (header_row, username_col):
+            return await _sort_table(ws, section, all_values)
+    return None
+
+
+async def sort_ranks() -> dict[str, list[tuple[str, str]]]:
+    """
+    /sortranks: sort every player table on Rook, Bastion and Ancillary.
+    Returns {tab: [(table cell, outcome), ...]}.
+    """
+    results: dict[str, list[tuple[str, str]]] = {}
+    tabs = [t for t in config.DETACHMENT_SHEETS if is_sortable_tab(t)] or ["[D] ROOK", "[D] BASTION", "[C] ANCILLARY"]
+    async with _write_lock:
+        for sheet_name in tabs:
+            try:
+                ws = await _get_worksheet_safe(sheet_name)
+                if ws is None:
+                    results[sheet_name] = [("", "skipped: tab not found")]
+                    continue
+                outcomes = []
+                for section in _find_table_sections(await ws.get_all_values()):
+                    if "EP" not in section["headers"]:
+                        continue  # not a roster (e.g. a small command table)
+                    outcome = await _sort_table_at(ws, section["header_row"], section["username_col"])
+                    if outcome:
+                        outcomes.append((_a1(section["header_row"], section["username_col"]), outcome))
+                results[ws.title] = outcomes
+            except Exception as exc:
+                logger.exception("Could not sort '%s'.", sheet_name)
+                results[sheet_name] = [("", f"failed: {exc}")]
+    return results
 
 
 # Promotion requirements: what you need to go FROM current rank TO next rank
@@ -898,6 +974,12 @@ async def promote_rank(player: PlayerRow, new_rank: str, force: bool = False) ->
         if updates:
             await ws.update_cells(updates, value_input_option="RAW")
 
+        # Rank changed → keep the table in rank order (whole lines move)
+        try:
+            await _sort_table_at(ws, target_section["header_row"], target_section["username_col"])
+        except Exception:
+            logger.exception("Promoted %s but couldn't re-sort the table.", player.username)
+
     logger.info("Promoted %s to %s in [%s] row %d (force=%s)",
                 player.username, new_rank_upper, player.sheet_name, row_num, force)
 
@@ -965,7 +1047,7 @@ def _majority_style(styles: dict[int, tuple]) -> tuple[tuple, int] | None:
 
 
 async def _restyle_rows(ws, section: dict, all_values: list[list[str]],
-                        only: list[int] | None = None) -> list[int]:
+                        only: list[int] | None = None, judge_by_all: bool = False) -> list[int]:
     """
     Give rows in a table the formatting most of its players have. *only*
     limits which rows may be changed (e.g. a newly placed player). Returns the
@@ -976,7 +1058,10 @@ async def _restyle_rows(ws, section: dict, all_values: list[list[str]],
         rows = [r for r, row in _section_rows(all_values, section)
                 if ucol < len(row) and str(row[ucol]).strip()]
         targets = set(only) if only is not None else set(rows)
-        reference = [r for r in rows if r not in (set(only) if only is not None else set())]
+        # Normally the rows being changed don't get a say in what "normal" looks like;
+        # after a sort, formatting belongs to row positions, so every player row counts.
+        exclude = set() if judge_by_all or only is None else set(only)
+        reference = [r for r in rows if r not in exclude]
         styles = await _read_formats(ws, ucol, sorted(set(reference) | targets))
         majority = _majority_style({r: styles[r] for r in reference})
         if majority is None:
@@ -1174,6 +1259,7 @@ async def _transfer_player_locked(
     force: bool = False,
 ) -> dict:
     # Use the player's points as they are in the sheet right now
+    src_table = None
     ws_src = await _get_worksheet_safe(player.sheet_name)
     if ws_src is not None:
         src_values = await ws_src.get_all_values()
@@ -1183,6 +1269,7 @@ async def _transfer_player_locked(
             fresh = _build_player(src_values[row_idx], section["headers"], ws_src.title, row_idx)
             fresh.sheet_name = player.sheet_name
             player = fresh
+            src_table = (section["header_row"], section["username_col"])
 
     from_ancillary = _is_ancillary(player.sheet_name)
     to_rook_bastion = _is_rook_or_bastion(dest_sheet)
@@ -1249,15 +1336,24 @@ async def _transfer_player_locked(
     if not await _clear_player_row(player):
         logger.warning("Transferred %s but could not clear their old row in %s.",
                        player.username, player.sheet_name)
+    elif ws_src is not None and src_table is not None:
+        # Close the gap they left (e.g. in Ancillary): everyone below moves up
+        try:
+            await _sort_table_at(ws_src, *src_table)
+        except Exception:
+            logger.exception("Couldn't close the gap in %s.", player.sheet_name)
 
-    # Match the table's formatting, then reorder by rank
+    # Match the table's formatting, then put the destination in rank order
     all_values = await ws_dest.get_all_values()
     for section in _find_table_sections(all_values):
         if (section["header_row"], section["username_col"]) == (
             dest_section["header_row"], dest_section["username_col"]
         ):
             await _restyle_rows(ws_dest, section, all_values, only=[dest_row - 1])
-            await _rewrite_section_sorted(ws_dest, section, all_values)
+            try:
+                await _sort_table_at(ws_dest, section["header_row"], section["username_col"])
+            except Exception:
+                logger.exception("Couldn't sort %s after the transfer.", dest_sheet)
             break
 
     old_rank = player.rank
@@ -1469,43 +1565,6 @@ async def find_ancillary_player(username: str, cache: SheetCache | None = None) 
 
 
 # ── Repair (used by /repairsheet) ────────────────────────────────────
-
-async def repair_rank_order(sheet_names: list[str] | None = None) -> dict[str, list[tuple[str, str]]]:
-    """
-    Sort every roster table (one with RANK and EP columns) by rank:
-    LCPL, PFC, PVT, RCT. Whole rows move, formatting included. Tables already
-    in order aren't touched. Returns {tab: [(table cell, outcome), ...]}.
-    """
-    results: dict[str, list[tuple[str, str]]] = {}
-    async with _write_lock:
-        for sheet_name in sheet_names or config.DETACHMENT_SHEETS:
-            try:
-                ws = await _get_worksheet_safe(sheet_name)
-                if ws is None:
-                    continue
-                all_values = await ws.get_all_values()
-                outcomes = []
-                for section in _find_table_sections(all_values):
-                    if "RANK" not in section["headers"] or "EP" not in section["headers"]:
-                        continue
-                    # Each sort moves rows, so read again before the next table
-                    all_values = await ws.get_all_values()
-                    fresh = next(
-                        (sec for sec in _find_table_sections(all_values)
-                         if (sec["header_row"], sec["username_col"]) == (section["header_row"], section["username_col"])),
-                        None,
-                    )
-                    if fresh is None:
-                        continue
-                    outcome = await _rewrite_section_sorted(ws, fresh, all_values)
-                    if outcome:
-                        outcomes.append((_a1(fresh["header_row"], fresh["username_col"]), outcome))
-                results[ws.title] = outcomes
-            except Exception as exc:
-                logger.exception("Could not sort '%s'.", sheet_name)
-                results[sheet_name] = [("", f"failed: {exc}")]
-    return results
-
 
 async def repair_row_formatting(sheet_names: list[str] | None = None) -> dict[str, list[int]]:
     """
@@ -1832,6 +1891,10 @@ async def _add_player_to_sheet_locked(
     if updates:
         await ws.update_cells(updates, value_input_option="RAW")
         await _restyle_rows(ws, dest_section, all_values, only=[dest_row - 1])
+        try:
+            await _sort_table_at(ws, dest_section["header_row"], dest_section["username_col"])
+        except Exception:
+            logger.exception("Added %s but couldn't sort the table.", username)
 
     location = f"{sheet_name} → {subdivision}" if subdivision else sheet_name
     logger.info("Added player %s (%s) to %s row %d", username, lore_name, location, dest_row)

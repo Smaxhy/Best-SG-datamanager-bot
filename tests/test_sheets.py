@@ -253,14 +253,14 @@ async def test_rewrite_section_sorted_orders_by_rank_and_compacts(monkeypatch):
     ])
     install_sheets(monkeypatch, ws)
     section = sheets._find_table_sections(ws.values)[0]
-    await sheets._rewrite_section_sorted(ws, section, await ws.get_all_values())
+    await sheets._sort_table(ws, section, await ws.get_all_values())
     assert [ws.cell(r, 6) for r in range(2, 7)] == ["L", "P", "R", "", ""]
     assert [ws.cell(r, 5) for r in range(2, 5)] == ["LCPL", "PVT", "RCT"]
     # Delta section untouched
     assert ws.cell(1, 15) == "USERNAME"
 
 
-async def test_promote_rank_deducts_points_and_touches_only_that_row(monkeypatch):
+async def test_promote_rank_deducts_points_and_moves_up_to_its_rank(monkeypatch):
     ws = rook_sheet(charlie=[
         ["RCT", "A", "Al", "0", "0", "0"],
         ["PVT", "Bob", "Bob J", "10", "5", "1"],
@@ -270,16 +270,14 @@ async def test_promote_rank_deducts_points_and_touches_only_that_row(monkeypatch
     bob = await sheets.find_player("Bob")
     msg = await sheets.promote_rank(bob, "pfc")
     assert "Rank: **PVT** → **PFC**" in msg
-    # Bob is promoted where he stands; nobody else's row moves
+    # The table is re-sorted: LCPL, then Bob (now PFC) with his whole line, then RCT
     assert _section_rows(ws, 6, count=3) == [
-        ("RCT", "A", "0", "0"),
-        ("PFC", "Bob", "1", "1"),
         ("LCPL", "C", "0", "0"),
+        ("PFC", "Bob", "1", "1"),
+        ("RCT", "A", "0", "0"),
     ]
-    assert ws.sort_calls == []
-    assert {c.row for call in ws.update_calls for c in call} == {4}
-    # MP isn't part of the PFC requirement, so it's left alone
-    assert ws.cell(3, 10) == "1"
+    # MP isn't part of the PFC requirement, so it's left alone (and moved with Bob)
+    assert (ws.cell(3, 7), ws.cell(3, 10)) == ("Bob J", "1")
 
 
 async def test_promote_rank_not_eligible_raises_and_writes_nothing(monkeypatch):
@@ -544,7 +542,7 @@ async def test_promote_uses_players_current_row(monkeypatch):
     bob = await sheets.find_player("Bob")
     ws.values[2], ws.values[3] = ws.values[3], ws.values[2]  # rows moved since lookup
     await sheets.promote_rank(bob, "PFC")
-    assert _section_rows(ws, 6, count=2) == [("RCT", "Al", "0", "0"), ("PFC", "Bob", "1", "1")]
+    assert _section_rows(ws, 6, count=2) == [("PFC", "Bob", "1", "1"), ("RCT", "Al", "0", "0")]
 
 
 async def test_clear_row_does_not_wipe_someone_else_after_resort(monkeypatch):
@@ -661,9 +659,9 @@ async def test_transfer_within_same_sheet_clears_the_old_row(monkeypatch):
     install_sheets(monkeypatch, rook)
     player = await sheets.find_player("Mover")
     await sheets.transfer_player(player, "[D] ROOK", "Delta", "PFC")
-    # Old row emptied (the source section isn't re-sorted), neighbour untouched
-    assert [rook.cell(r, 6) for r in (2, 3)] == ["", "Stay"]
-    assert (rook.cell(2, 8), rook.cell(3, 8)) == ("", "2")
+    # Gap left in Charlie is closed: Stay moves up with their whole line
+    assert [rook.cell(r, 6) for r in (2, 3)] == ["Stay", ""]
+    assert (rook.cell(2, 5), rook.cell(2, 8), rook.cell(3, 8)) == ("PVT", "2", "")
     assert (rook.cell(2, 15), rook.cell(2, 17)) == ("Mover", "7")
 
 
