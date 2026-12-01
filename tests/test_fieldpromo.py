@@ -79,10 +79,9 @@ async def test_field_promo_skips_requirements_and_keeps_points(callback, monkeyp
     embed = inter.followup.sent[-1]
     assert embed.title == "🎖️ Field Promotion"
     assert "**PVT** → **PFC**" in embed.description and "EP 1 · TP 0 · MP 0" in embed.description
-    # Only Smaxhy's row changed: rank PFC, points untouched; nobody moved
-    assert [ws.cell(r, 6) for r in (2, 3, 4)] == ["Above", "Smaxhy", "Below"]
-    assert (ws.cell(3, 5), ws.cell(3, 8), ws.cell(3, 9)) == ("PFC", "1", "0")
-    assert {c.row for call in ws.update_calls for c in call} == {4}
+    # Smaxhy (now PFC) moves above the PVT with their whole line; points untouched
+    assert [ws.cell(r, 6) for r in (2, 3, 4)] == ["Smaxhy", "Above", "Below"]
+    assert (ws.cell(2, 5), ws.cell(2, 7), ws.cell(2, 8), ws.cell(2, 9)) == ("PFC", "Jessica Cruz", "1", "0")
 
 
 async def test_field_promo_into_detachment_keeps_all_points(callback, monkeypatch):

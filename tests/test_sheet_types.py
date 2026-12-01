@@ -41,12 +41,14 @@ async def test_resort_moves_checkboxes_with_their_player(monkeypatch):
     install_sheets(monkeypatch, ws)
     all_values = await ws.get_all_values()
     section = sheets._find_table_sections(all_values)[0]
-    await sheets._rewrite_section_sorted(ws, section, all_values)
+    await sheets._sort_table(ws, section, all_values)
 
     assert (ws.cell(2, 2), ws.cell(3, 2)) == ("High", "Low")
     assert ws.typed[(2, 7)] is True and ws.typed[(2, 8)] is True    # High's ticks moved with them
     assert ws.typed[(3, 7)] is True and ws.typed[(3, 8)] is False   # Low's ticks moved with them
-    assert ws.update_calls == []  # nothing rewritten as text — Sheets moved the rows
+    assert ws.typed[(2, 4)] == 4                                     # points stay numbers
+    assert not any(isinstance(c.value, str) and c.value.upper() in ("TRUE", "FALSE")
+                   for call in ws.update_calls for c in call)
 
 
 async def test_stat_updates_write_numbers(monkeypatch):
