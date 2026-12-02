@@ -694,6 +694,11 @@ def is_sortable_tab(sheet_name: str) -> bool:
     return any(key in sheet_name.upper() for key in SORT_TABS)
 
 
+def sortable_tabs() -> list[str]:
+    """The Rook, Bastion and Ancillary tabs — the only ones /sortranks and /repairsheet touch."""
+    return [t for t in config.DETACHMENT_SHEETS if is_sortable_tab(t)] or ["[D] ROOK", "[D] BASTION", "[C] ANCILLARY"]
+
+
 def _sort_rank_key(value) -> int:
     """LCPL 0, PFC 1, PVT 2, RCT 3. Unknown ranks (SGT, CPL…) stay above LCPL; blank last."""
     v = str(value or "").strip().upper()
@@ -823,9 +828,8 @@ async def sort_ranks() -> dict[str, list[tuple[str, str]]]:
     Returns {tab: [(table cell, outcome), ...]}.
     """
     results: dict[str, list[tuple[str, str]]] = {}
-    tabs = [t for t in config.DETACHMENT_SHEETS if is_sortable_tab(t)] or ["[D] ROOK", "[D] BASTION", "[C] ANCILLARY"]
     async with _write_lock:
-        for sheet_name in tabs:
+        for sheet_name in sortable_tabs():
             try:
                 ws = await _get_worksheet_safe(sheet_name)
                 if ws is None:
@@ -1580,7 +1584,7 @@ async def repair_row_formatting(sheet_names: list[str] | None = None) -> dict[st
     """
     changed: dict[str, list[int]] = {}
     async with _write_lock:
-        for sheet_name in sheet_names or config.DETACHMENT_SHEETS:
+        for sheet_name in sheet_names or sortable_tabs():
             try:
                 ws = await _get_worksheet_safe(sheet_name)
                 if ws is None:
@@ -1603,7 +1607,7 @@ async def repair_sheet_types(sheet_names: list[str] | None = None) -> dict[str, 
     """
     fixed: dict[str, int] = {}
     async with _write_lock:
-        for sheet_name in sheet_names or config.DETACHMENT_SHEETS:
+        for sheet_name in sheet_names or sortable_tabs():
             try:
                 ws = await _get_worksheet_safe(sheet_name)
                 if ws is None:
