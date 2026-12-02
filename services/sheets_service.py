@@ -104,12 +104,41 @@ async def _get_worksheet_safe(sheet_name: str):
     all_ws = await ss.worksheets()
     available_names = [ws.title for ws in all_ws]
     logger.info("Sheet '%s' not found. Available tabs: %s", sheet_name, available_names)
-    target = sheet_name.strip().lower()
-    for ws in all_ws:
-        if ws.title.strip().lower() == target:
-            logger.info("Found fuzzy match: '%s' -> '%s'", sheet_name, ws.title)
-            return ws
+    match = _match_tab_title(sheet_name, available_names)
+    if match is not None:
+        logger.info("Found fuzzy match: '%s' -> '%s'", sheet_name, match)
+        return next(ws for ws in all_ws if ws.title == match)
     logger.warning("No match for '%s' in any tab.", sheet_name)
+    return None
+
+
+def _tab_key(title: str) -> str:
+    """'[C] Ancilliary ' -> 'cancilliary' — letters and digits only, lower case."""
+    return re.sub(r"[^a-z0-9]", "", title.lower())
+
+
+def _match_tab_title(wanted: str, titles: list[str]) -> str | None:
+    """
+    The real tab for *wanted*, allowing for case, spacing, brackets and small
+    spelling differences ("[C] ANCILLARY" finds "[C] Ancilliary"). Only an
+    unambiguous close match is accepted.
+    """
+    key = _tab_key(wanted)
+    exact = [t for t in titles if _tab_key(t) == key]
+    if exact:
+        return exact[0]
+    if _is_ancillary(wanted):
+        anc = [t for t in titles if _is_ancillary(t)]
+        if len(anc) == 1:
+            return anc[0]
+    # A typo only: same start and end, at most 2 letters different in length
+    # (so "J. COMMAND" never turns into "COMMAND").
+    close = [
+        k for k in difflib.get_close_matches(key, [_tab_key(t) for t in titles], n=3, cutoff=0.85)
+        if k[:2] == key[:2] and k[-2:] == key[-2:] and abs(len(k) - len(key)) <= 2
+    ]
+    if len(close) == 1:
+        return next(t for t in titles if _tab_key(t) == close[0])
     return None
 
 
@@ -686,7 +715,7 @@ def _section_span(all_values: list[list[str]], section: dict) -> tuple[int, int]
 
 # ── Rank sorting (/sortranks, and automatically after rank changes) ────
 
-SORT_TABS = ("ROOK", "BASTION", "ANCILLARY")
+SORT_TABS = ("ROOK", "BASTION", "ANCIL")  # "ANCIL" also covers Ancilliary/Anciliary spellings
 
 
 def is_sortable_tab(sheet_name: str) -> bool:
@@ -1230,8 +1259,8 @@ async def _clear_player_row(player: PlayerRow) -> bool:
 
 
 def _is_ancillary(sheet_name: str) -> bool:
-    """Check if a sheet is the Ancillary sheet (fuzzy)."""
-    return "ANCILLARY" in sheet_name.upper()
+    """Check if a sheet is the Ancillary sheet, however it's spelled (Ancillary, Ancilliary…)."""
+    return "ANCIL" in sheet_name.upper()
 
 
 def _is_rook_or_bastion(sheet_name: str) -> bool:
