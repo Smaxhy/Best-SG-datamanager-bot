@@ -210,10 +210,10 @@ def _find_table_sections(all_values: list[list[str]]) -> list[dict]:
                     if _header_key(row[c]) == "RANK":
                         headers["RANK"] = c
                         break
-            for c in range(ucol + 1, min(len(row), ucol + 9)):
+            for c in range(ucol + 1, min(len(row), ucol + 21)):
                 v = _header_key(row[c])
-                if v.replace(" ", "") == "USERNAME":
-                    break
+                if v.replace(" ", "") == "USERNAME" or v == "RANK":
+                    break  # next table starts here
                 if v in ("LORE NAME", "LORENAME", "LORE", "LORE NAMES") and "LORE NAME" not in headers:
                     headers["LORE NAME"] = c
                 elif v == "EP" and "EP" not in headers:
@@ -744,7 +744,7 @@ async def _sort_table(ws, section: dict, all_values: list[list[str]]) -> str | N
     """
     ucol = section["username_col"]
     rows = list(_section_rows(all_values, section))
-    player_rows = [r for r, row in rows if ucol < len(row) and str(row[ucol]).strip()]
+    player_rows = [r for r, row in rows if _row_kind(row, section) == "player"]
     if not player_rows:
         return None
 
@@ -758,7 +758,7 @@ async def _sort_table(ws, section: dict, all_values: list[list[str]]) -> str | N
     used = [r for r, row in rows if not _row_is_empty(row, section)]
     last = used[-1]
     players = set(player_rows)
-    banners = {r for r, row in rows if r <= last and r not in players and not _row_is_empty(row, section)}
+    banners = {r for r, row in rows if r <= last and _row_kind(row, section) == "banner"}
     slots = [r for r in range(section["header_row"] + 1, last + 1) if r not in banners]
 
     typed = await _read_typed(ws, all_values)
@@ -1079,27 +1079,33 @@ async def _restyle_rows(ws, section: dict, all_values: list[list[str]],
         return []
 
 
-def _row_is_empty(row: list[str], section: dict) -> bool:
+def _cell(row: list, col: int | None) -> str:
+    return str(row[col]).strip() if col is not None and col < len(row) else ""
+
+
+def _row_kind(row: list, section: dict) -> str:
     """
-    A row is free only if every cell across the table is blank, apart from
-    template defaults: a rank, 0 points, or an unticked box. Any other text
-    (a divider like "LANCE CORPORALS", a note) means it isn't a player slot.
+    "player" — has a username or a lore name (half-filled rows count, so their
+               data is never overwritten and moves with them);
+    "banner" — no names, but text in the first column that isn't a rank
+               (e.g. "LANCE CORPORALS");
+    "free"   — anything else. Defaults on empty rows (a rank chip, 0 points,
+               unticked boxes, a status dropdown, formulas) don't matter.
     """
-    by_col = {col: key for key, col in section["headers"].items()}
-    start, end = section.get("span") or (min(by_col), max(by_col))
-    for c in range(start, end + 1):
-        v = str(row[c]).strip() if c < len(row) else ""
-        if not v:
-            continue
-        key = by_col.get(c)
-        if key == "RANK" and v.upper() in RANK_ORDER:
-            continue
-        if key in NUMBER_COLUMNS and v in ("0", "0.0"):
-            continue
-        if key in CHECKBOX_COLUMNS and v.upper() == "FALSE":
-            continue
-        return False
-    return True
+    headers = section["headers"]
+    if _cell(row, headers.get("USERNAME")) or _cell(row, headers.get("LORE NAME")):
+        return "player"
+    start = (section.get("span") or (min(headers.values()), 0))[0]
+    for col in dict.fromkeys([headers.get("RANK"), start]):
+        v = _cell(row, col)
+        if v and v.upper() not in RANK_ORDER and not _NUM_RE.fullmatch(v) and v.upper() not in ("TRUE", "FALSE"):
+            return "banner"
+    return "free"
+
+
+def _row_is_empty(row: list, section: dict) -> bool:
+    """A free slot for a player (see _row_kind)."""
+    return _row_kind(row, section) == "free"
 
 
 def _label_above(all_values: list[list[str]], section: dict, rows_up: int = 3) -> str:
@@ -1854,6 +1860,8 @@ async def _add_player_to_sheet_locked(
             sec for sec in sections
             if "EP" in sec["headers"] or "DEVICE STATUS" in sec["headers"] or len(sec["headers"]) > 3
         ]
+        # On Ancillary, new people go in the recruits table if one is labelled
+        targets.sort(key=lambda sec: "RECRUIT" not in _label_above(all_values, sec))
         found = _first_empty_row(all_values, targets)
         if found is None:
             raise RuntimeError(f"No empty row found in '{sheet_name}'")
