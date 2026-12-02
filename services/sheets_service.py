@@ -270,7 +270,58 @@ def _find_table_sections(all_values: list[list[str]]) -> list[dict]:
                        row_idx + 1, ucol, headers)
         if username_cols:
             _assign_spans(row, [sec for sec in sections if sec["header_row"] == row_idx])
+    for sec in sections:
+        _widen_span(all_values, sec, sections)
     return sections
+
+
+def _widen_span(all_values: list[list], section: dict, sections: list[dict]) -> None:
+    """
+    Stretch a table's span over every column its players actually use, even
+    without a recognised header (Ancillary's NO dropdown left of USERNAME,
+    the Unscouted dropdown on the right). A column counts if its header cell
+    has text or at least half the players have a value in it. One empty column
+    (e.g. the hidden half of a merged K:L) may be stepped over; two in a row
+    end the table. Never crosses into a neighbouring table.
+    """
+    header_row = section["header_row"]
+    header = all_values[header_row]
+    start, end = section["span"]
+    ucol = section["username_col"]
+    lcol = section["headers"].get("LORE NAME")
+
+    # Players under the provisional span
+    players = []
+    for r, row in _section_rows(all_values, section):
+        if (ucol < len(row) and str(row[ucol]).strip()) or (lcol is not None and lcol < len(row) and str(row[lcol]).strip()):
+            players.append(row)
+    if not players:
+        return
+
+    neighbours = [sec["span"] for sec in sections
+                  if sec is not section and sec["header_row"] == header_row and "span" in sec]
+    left_limit = max([e + 1 for s_, e in neighbours if e < start], default=0)
+    right_limit = min([s_ - 1 for s_, e in neighbours if s_ > end], default=max(len(r) for r in [header] + players) - 1)
+
+    def used(c):
+        if c < len(header) and str(header[c]).strip():
+            return True
+        filled = sum(1 for row in players if c < len(row) and str(row[c]).strip())
+        return filled * 2 >= len(players)
+
+    def walk(edge, step, limit):
+        gap, c = 0, edge + step
+        while (c >= limit if step < 0 else c <= limit):
+            if used(c):
+                edge, gap = c, 0
+            else:
+                gap += 1
+                if gap >= 2:
+                    break
+            c += step
+        return edge
+
+    section["span"] = (walk(start, -1, left_limit), walk(end, 1, right_limit))
 
 
 def _num(value):
@@ -782,12 +833,12 @@ async def _sort_table(ws, section: dict, all_values: list[list[str]]) -> str | N
     if not player_rows:
         return None
 
+    # No rank column (Ancillary: everyone's a recruit) → just close the gaps
     rank_col = _rank_column(all_values, section, player_rows)
-    if rank_col is None:
-        return "skipped: couldn't find the rank column"
 
     start, end = _section_span(all_values, section)
-    start = min(start, rank_col)
+    if rank_col is not None:
+        start = min(start, rank_col)
 
     used = [r for r, row in rows if not _row_is_empty(row, section)]
     last = used[-1]
@@ -804,18 +855,37 @@ async def _sort_table(ws, section: dict, all_values: list[list[str]]) -> str | N
         row = typed[r] if r < len(typed) else []
         return row[c] if c < len(row) else ""
 
-    def blank(c):
-        return False if by_col.get(c) in CHECKBOX_COLUMNS else ""
-
     def is_blank(v):
         return v in ("", None, False) or (isinstance(v, str) and not v.strip())
 
-    order = sorted(player_rows, key=lambda r: (_sort_rank_key(cell(r, rank_col)), r))
+    # What an empty row of this table normally holds ("NO", 0, "Unscouted"…):
+    # the most common value per column among the empty rows between the players
+    # and just below the last one — not the bare rows further down the sheet.
+    near_free = [r for r, row in rows if r <= last + 5 and _row_kind(row, section) == "free"]
+    defaults = {}
+    for c in cols:
+        counts: dict = {}
+        for r in near_free:
+            v = cell(r, c)
+            counts[repr(v)] = (counts.get(repr(v), (0, v))[0] + 1, v)
+        if counts:
+            n, v = max(counts.values(), key=lambda nv: nv[0])
+            defaults[c] = v if n * 2 >= len(near_free) else ""
+        else:
+            defaults[c] = False if by_col.get(c) in CHECKBOX_COLUMNS else ""
+
+    def vacated(slot):
+        # Clear a row a player moved out of back to the table's defaults; leave
+        # cells that were already blank alone (no defaults where there were none).
+        return [cell(slot, c) if is_blank(cell(slot, c)) else defaults[c] for c in cols]
+
+    rank_of = (lambda r: _sort_rank_key(cell(r, rank_col))) if rank_col is not None else (lambda r: 0)
+    order = sorted(player_rows, key=lambda r: (rank_of(r), r))
     lines = {r: [cell(r, c) for c in cols] for r in player_rows}
 
     updates, moved = [], []
     for i, slot in enumerate(slots):
-        new = lines[order[i]] if i < len(order) else [blank(c) for c in cols]
+        new = lines[order[i]] if i < len(order) else vacated(slot)
         old = [cell(slot, c) for c in cols]
         changed = False
         for c, o, n in zip(cols, old, new):
@@ -1096,7 +1166,7 @@ async def _restyle_rows(ws, section: dict, all_values: list[list[str]],
         exclude = set() if judge_by_all or only is None else set(only)
         reference = [r for r in rows if r not in exclude]
         styles = await _read_formats(ws, ucol, sorted(set(reference) | targets))
-        majority = _majority_style({r: styles[r] for r in reference})
+        majority = _majority_style({r: styles.get(r) for r in reference})
         if majority is None:
             return []
         key, src = majority
@@ -1128,11 +1198,11 @@ def _row_kind(row: list, section: dict) -> str:
     headers = section["headers"]
     if _cell(row, headers.get("USERNAME")) or _cell(row, headers.get("LORE NAME")):
         return "player"
-    start = (section.get("span") or (min(headers.values()), 0))[0]
-    for col in dict.fromkeys([headers.get("RANK"), start]):
-        v = _cell(row, col)
-        if v and v.upper() not in RANK_ORDER and not _NUM_RE.fullmatch(v) and v.upper() not in ("TRUE", "FALSE"):
-            return "banner"
+    # Banners ("LANCE CORPORALS") are spotted in the RANK column. Tables without
+    # one (Ancillary) have defaults like "NO" on every empty row — not banners.
+    v = _cell(row, headers.get("RANK"))
+    if v and v.upper() not in RANK_ORDER and not _NUM_RE.fullmatch(v) and v.upper() not in ("TRUE", "FALSE"):
+        return "banner"
     return "free"
 
 
