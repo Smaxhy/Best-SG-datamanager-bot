@@ -736,9 +736,10 @@ async def test_add_player_does_not_overwrite_half_filled_row(monkeypatch):
     ])
     install_sheets(monkeypatch, anc)
     msg = await sheets.add_player_to_sheet("New", "New Guy", "[C] ANCILLARY")
-    assert "(row 5)" in msg
-    assert anc.cell(3, 3) == "Leftover Lore"
-    assert anc.cell(4, 2) == "New"
+    assert "(row 5)" in msg  # the half-filled row wasn't used as a free slot
+    # After the rank sort the leftover row (no rank) sits below the new RCT, data intact
+    assert [anc.cell(r, 2) for r in (2, 3, 4)] == ["A", "New", ""]
+    assert (anc.cell(4, 3), anc.cell(4, 4)) == ("Leftover Lore", "3")
 
 
 async def test_add_player_full_subdivision(monkeypatch):
