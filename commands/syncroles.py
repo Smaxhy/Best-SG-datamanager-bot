@@ -1,7 +1,11 @@
 """
-/syncroles — bring everyone's Discord roles in line with Ancillary, Rook and
-Bastion (rank, unit and squad roles only). Shows a preview first; nothing
-changes until Apply is pressed. Staff/NCO only.
+/syncroles — bring Discord roles in line with Ancillary, Rook and Bastion.
+Shows a preview first; nothing changes until Apply is pressed. Staff/NCO only.
+
+Anyone who is Corporal or above (in Discord, or on the sheet) is never touched.
+By default it's gentle: rank roles only (Recruit → Lance Corporal), and it
+never moves anyone down — if Discord already shows a higher rank than the
+sheet, they're left alone. include_units:True also fixes unit and squad roles.
 """
 
 from __future__ import annotations
@@ -29,26 +33,26 @@ def _has_permission(interaction: discord.Interaction) -> bool:
 
 
 def preview_lines(changes, missing, ambiguous) -> list[str]:
+    """Only the people who'll actually change are listed; everyone else is one count line."""
     todo = [c for c in changes if c.changes]
-    problems = [c for c in changes if c.problem and not c.changes]
-    lines = [f"**{len(todo)}** member{'s' if len(todo) != 1 else ''} to update · "
-             f"{len(changes) - len(todo) - len(problems)} already correct"]
+    lines = [f"**{len(todo)}** member{'s' if len(todo) != 1 else ''} to update"]
     if todo:
         lines.append("")
         lines += [c.describe() for c in todo[:40]]
         if len(todo) > 40:
             lines.append(f"… and {len(todo) - 40} more")
-    if problems:
-        lines.append("")
-        lines.append(f"**Skipped ({len(problems)})**")
-        lines += [c.describe() for c in problems[:15]]
-    if missing:
-        lines.append("")
-        lines.append(f"**Not found in Discord ({len(missing)})** — nickname should end in \"| Username\":")
-        lines.append(", ".join(missing[:60]) + (" …" if len(missing) > 60 else ""))
-    if ambiguous:
-        lines.append("")
-        lines.append(f"**More than one member matches ({len(ambiguous)}):** " + ", ".join(ambiguous[:30]))
+    left_alone = [
+        (sum(1 for c in changes if not c.changes and not c.problem and not c.skipped_higher and not c.senior),
+         "already correct"),
+        (sum(1 for c in changes if c.senior), "Corporal or above — left alone"),
+        (sum(1 for c in changes if c.skipped_higher), "ranked higher in Discord than on the sheet — left alone"),
+        (sum(1 for c in changes if c.problem and not c.changes), "skipped (sheet needs fixing)"),
+        (len(missing), "not found in Discord"),
+        (len(ambiguous), "match more than one member"),
+    ]
+    summary = " · ".join(f"{n} {label}" for n, label in left_alone if n)
+    if summary:
+        lines += ["", f"-# {summary}"]
     return lines
 
 
@@ -100,14 +104,15 @@ class ApplyView(discord.ui.View):
 
 def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
-    @tree.command(name="syncroles", description="Match Discord rank/unit/squad roles to Ancillary, Rook & Bastion")
-    async def syncroles_command(interaction: discord.Interaction):
+    @tree.command(name="syncroles", description="Match Discord rank roles to the sheet (preview first)")
+    @app_commands.describe(include_units="Also fix unit & squad roles (Ancillary Company, Rook Detachment, Charlie Squad…)")
+    async def syncroles_command(interaction: discord.Interaction, include_units: bool = False):
         if not _has_permission(interaction):
             await interaction.response.send_message("❌ Only Staff or NCOs can sync roles.", ephemeral=True)
             return
         await interaction.response.defer()
         try:
-            changes, missing, ambiguous = await role_service.plan_changes(interaction.guild)
+            changes, missing, ambiguous = await role_service.plan_changes(interaction.guild, gentle=not include_units)
         except Exception:
             logger.exception("syncroles failed")
             await _send(interaction, "💥 Couldn't read the sheet. Check the logs.")

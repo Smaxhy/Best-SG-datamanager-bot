@@ -16,6 +16,7 @@ Nobody is ever guessed: no match or two matches means no change, reported.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 import discord
@@ -115,6 +116,8 @@ class RoleChange:
     add: list = field(default_factory=list)       # discord.Role
     remove: list = field(default_factory=list)
     problem: str | None = None
+    skipped_higher: bool = False                  # Discord rank already above the sheet's
+    senior: bool = False                          # Corporal or above — never touched
 
     @property
     def changes(self) -> bool:
@@ -131,8 +134,39 @@ def _role_lookup(guild) -> dict[str, object]:
     return {r.name.casefold(): r for r in guild.roles}
 
 
-def diff(guild, member, username: str, places: list[dict]) -> RoleChange:
+RANK_LADDER = ["Recruit", "Private", "Private First Class", "Lance Corporal"]   # low → high
+
+# Corporal and above (NCOs and officers) are never touched by any role sync.
+SENIOR_WORDS = ("corporal", "sergeant", "lieutenant", "captain", "major", "colonel",
+                "general", "commander", "officer", "nco")
+
+
+def is_senior_role(role, nco_role_id: int = 0) -> bool:
+    name = role.name.casefold()
+    if name == "lance corporal":
+        return False
+    words = set(re.findall(r"[a-z]+", name))
+    return bool(nco_role_id) and role.id == nco_role_id or bool(words & set(SENIOR_WORDS))
+
+
+def is_senior(member, places: list[dict]) -> bool:
+    """Corporal or higher in Discord, or a rank above LCPL on the sheet (CPL, SGT…)."""
+    import config
+    if any(is_senior_role(r, config.NCO_ROLE_ID) for r in member.roles):
+        return True
+    return any(p.get("rank") and p["rank"].upper() not in RANK_ROLES for p in places)
+
+
+def diff(guild, member, username: str, places: list[dict], gentle: bool = False) -> RoleChange:
+    """
+    The role changes that bring *member* in line with the sheet.
+    gentle (bulk /syncroles default): rank roles only, and never moves someone
+    DOWN — if Discord already shows a higher rank than the sheet, leave it.
+    """
     change = RoleChange(username=username, member=member)
+    if is_senior(member, places):
+        change.senior = True          # Corporal or above — hands off completely
+        return change
     want, manage, problem = plan_for(places)
     if problem:
         change.problem = problem
@@ -140,6 +174,14 @@ def diff(guild, member, username: str, places: list[dict]) -> RoleChange:
 
     roles = _role_lookup(guild)
     have = {r.id for r in member.roles}
+    if gentle:
+        manage &= set(RANK_ROLES.values())
+        want &= manage
+        sheet_rank = next((RANK_LADDER.index(n) for n in want if n in RANK_LADDER), None)
+        held = [RANK_LADDER.index(r.name) for r in member.roles if r.name in RANK_LADDER]
+        if sheet_rank is None or (held and max(held) > sheet_rank):
+            change.skipped_higher = bool(held) and sheet_rank is not None
+            return change
     top = guild.me.top_role
     blocked, missing = [], []
     for name in sorted(manage):
@@ -180,7 +222,8 @@ async def apply(change: RoleChange, reason: str) -> RoleChange:
     return change
 
 
-async def plan_changes(guild, usernames: list[str] | None = None) -> tuple[list[RoleChange], list[str], list[str]]:
+async def plan_changes(guild, usernames: list[str] | None = None,
+                       gentle: bool = False) -> tuple[list[RoleChange], list[str], list[str]]:
     """
     Work out role changes from the sheet. *usernames* = only these players
     (e.g. after a promotion); None = everyone on Ancillary, Rook and Bastion.
@@ -201,7 +244,7 @@ async def plan_changes(guild, usernames: list[str] | None = None) -> tuple[list[
         elif member == "ambiguous":
             ambiguous.append(username)
         else:
-            changes.append(diff(guild, member, username, places))
+            changes.append(diff(guild, member, username, places, gentle=gentle))
     return changes, missing, ambiguous
 
 
