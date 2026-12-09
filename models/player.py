@@ -59,8 +59,10 @@ class ScanResult:
     tp_added: int = 0
     mp_added: int = 0
     new_flags: int = 0   # logs that got ⚠️ for the first time this scan
+    unreadable: int = 0  # messages that looked like logs but couldn't be read
     deletable: list = field(default_factory=list)  # logs fully counted (✅), nothing held back — safe to delete
     credited: list = field(default_factory=list)   # "Bob +2 EP +1 TP" for each new credit
+    credited_players: list = field(default_factory=list)  # sheet usernames credited this scan
     new_flag_lines: list = field(default_factory=list)  # what went wrong, for logs flagged for the first time
     flagged_messages: list = field(default_factory=list)
     issues: list = field(default_factory=list)  # list[ScanIssue]

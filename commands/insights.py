@@ -2,6 +2,7 @@
 /eligible — who meets the requirements for their next rank
 /whois    — everything about one player in one card
 /inactive — players with no counted logs in the last N days
+/logcount — how many logs each player had counted recently (spot abuse)
 
 All read-only. Ancillary, Rook and Bastion only.
 """
@@ -63,6 +64,7 @@ def _as_utc(when: datetime) -> datetime:
 
 
 def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
+    register_logcount(tree)
 
     # ── /eligible ────────────────────────────────────────────────────
     @tree.command(name="eligible", description="Players who meet the requirements for their next rank")
@@ -186,3 +188,65 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
             lines.append(", ".join(sorted(names, key=str.lower)))
         for chunk in chunk_lines(f"**💤 No counted logs in {days} days — {total} player(s)**", lines):
             await _send(interaction, chunk, allowed_mentions=discord.AllowedMentions.none())
+
+
+def logcount_lines(credits: list[dict], days: int, username: str | None, guild_id: int | None,
+                   limit: int = 5) -> list[str]:
+    if username:
+        if not credits:
+            return [f"No counted logs for **{username}** in the last {days} day(s)."]
+        ep = sum(c["ep"] for c in credits)
+        tp = sum(c["tp"] for c in credits)
+        mp = sum(c["mp"] for c in credits)
+        lines = [f"**{len(credits)} log(s)** · EP +{ep:g} · TP +{tp:g} · MP +{mp:g}", ""]
+        for c in credits[:40]:
+            when = int(_as_utc(c["when"]).timestamp())
+            link = (f" · [log](https://discord.com/channels/{guild_id}/{c['channel_id']}/{c['message_id']})"
+                    if guild_id else "")
+            pts = " ".join(f"+{v:g} {k}" for k, v in (("EP", c["ep"]), ("TP", c["tp"]), ("MP", c["mp"])) if v) or "+0"
+            lines.append(f"• <t:{when}:f> — {pts} · by {c['dm']}{link}")
+        if len(credits) > 40:
+            lines.append(f"… and {len(credits) - 40} more")
+        return lines
+
+    per: dict[str, dict] = {}
+    for c in credits:
+        p = per.setdefault(c["username"].lower(), {"name": c["username"], "n": 0, "ep": 0, "tp": 0, "mp": 0})
+        p["n"] += 1
+        p["ep"] += c["ep"]
+        p["tp"] += c["tp"]
+        p["mp"] += c["mp"]
+    if not per:
+        return [f"No counted logs in the last {days} day(s)."]
+    ranked = sorted(per.values(), key=lambda p: (-p["n"], p["name"].lower()))
+    lines = []
+    for i, p in enumerate(ranked[:30], 1):
+        flag = " 🚨" if p["n"] > limit * days else ""
+        lines.append(f"{i}. **{p['name']}** — {p['n']} log(s) · EP +{p['ep']:g} TP +{p['tp']:g} MP +{p['mp']:g}{flag}")
+    if len(ranked) > 30:
+        lines.append(f"… and {len(ranked) - 30} more players")
+    return lines
+
+
+def register_logcount(tree: app_commands.CommandTree) -> None:
+    @tree.command(name="logcount", description="How many logs players had counted recently — spot anyone abusing it")
+    @app_commands.describe(days="How far back to look (default 7)",
+                           username="(Optional) One player — lists each of their logs")
+    async def logcount_command(interaction: discord.Interaction, days: app_commands.Range[int, 1, 90] = 7,
+                               username: str | None = None):
+        if not has_required_role(interaction):
+            await interaction.response.send_message("❌ You do not have permission to use this command.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        credits = await db.credits_since(since, username)
+        from services.discord_service import log_alert_settings
+        cfg = await log_alert_settings()
+        per_day = (cfg["max"] / cfg["hours"] * 24) if cfg.get("max") else 10 ** 6
+        title = (f"**📈 Logs counted for {username} — last {days} day(s)**" if username
+                 else f"**📈 Most logs counted — last {days} day(s)**")
+        lines = logcount_lines(credits, days, username, getattr(interaction.guild, "id", None), limit=per_day)
+        if not username and cfg.get("max"):
+            lines += ["", f"-# 🚨 = more than {cfg['max']} per {cfg['hours']}h on average"]
+        for chunk in chunk_lines(title, lines):
+            await _send(interaction, chunk, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
