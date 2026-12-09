@@ -184,11 +184,11 @@ def _db(fresh_db):
 
 @pytest.fixture(autouse=True)
 def _staff(monkeypatch):
-    monkeypatch.setattr(syncroles.config, "STAFF_ROLE_ID", 11)
-    monkeypatch.setattr(syncroles.config, "NCO_ROLE_ID", 12)
+    monkeypatch.setattr(syncroles.config, "STAFF_ROLE_ID", 9911)
+    monkeypatch.setattr(syncroles.config, "NCO_ROLE_ID", 9912)
 
 
-def _interaction(guild, role_id=11, uid=42):
+def _interaction(guild, role_id=9911, uid=42):
     sent, views = [], []
 
     async def send(content=None, view=None, **kw):
@@ -244,7 +244,7 @@ async def test_syncroles_is_staff_or_nco_only(monkeypatch):
 
 
 async def test_fieldpromo_updates_roles(monkeypatch):
-    monkeypatch.setattr(fieldpromo.config, "STAFF_ROLE_ID", 11)
+    monkeypatch.setattr(fieldpromo.config, "STAFF_ROLE_ID", 9911)
     sheet(monkeypatch, rook=[["PVT", "Smaxhy", "Jessica Cruz", "1", "0", "0"]])
     g = Guild([])
     m = Member(1, "Jessica Cruz | Smaxhy", g.r("Private", "Rook Detachment", "Charlie Squad"))
@@ -255,3 +255,74 @@ async def test_fieldpromo_updates_roles(monkeypatch):
     # Roles change quietly: the only reply is the usual field-promotion message
     assert not any(isinstance(x, str) and "🎭" in x for x in inter.sent)
     assert [x.title for x in inter.sent if isinstance(x, discord.Embed)] == ["🎖️ Field Promotion"]
+
+
+# ── calmer /syncroles + hands off Corporal and above ─────────────────
+
+def _guild_with(*extra):
+    g = Guild([])
+    for i, name in enumerate(extra):
+        role = Role(500 + i, name, 50 + i)
+        g.roles.append(role)
+        g.by_name[name] = role
+    return g
+
+
+async def test_gentle_sync_only_fixes_rank_roles(monkeypatch):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "J C", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "J | Smaxhy", g.r("Private", "Bastion Detachment"))   # wrong unit in Discord
+    g.members = [m]
+    changes, _, _ = await rs.plan_changes(g, gentle=True)
+    (c,) = changes
+    assert [r.name for r in c.add] == ["Private First Class"] and [r.name for r in c.remove] == ["Private"]
+    # include_units (full) would also fix the unit + squad
+    (full,), _, _ = await rs.plan_changes(g, gentle=False)
+    assert {"Rook Detachment", "Charlie Squad"} <= {r.name for r in full.add}
+
+
+async def test_gentle_sync_never_moves_anyone_down(monkeypatch):
+    sheet(monkeypatch, rook=[["PVT", "Smaxhy", "J C", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "J | Smaxhy", g.r("Private First Class"))   # promoted in Discord before the sheet
+    g.members = [m]
+    (c,), _, _ = await rs.plan_changes(g, gentle=True)
+    assert not c.changes and c.skipped_higher
+
+
+@pytest.mark.parametrize("senior_role", ["Corporal", "Sergeant", "Staff Sergeant", "Second Lieutenant"])
+async def test_corporal_or_above_in_discord_is_never_touched(monkeypatch, senior_role):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "J C", "0", "0", "0"]])
+    g = _guild_with(senior_role)
+    m = Member(1, "J | Smaxhy", g.r("Private", senior_role, "Bastion Detachment"))
+    g.members = [m]
+    before = m.names()
+    for gentle in (True, False):
+        (c,), _, _ = await rs.plan_changes(g, gentle=gentle)
+        assert c.senior and not c.changes
+    assert await rs.sync_players(g, ["Smaxhy"], "promote") == [] and m.names() == before
+
+
+async def test_rank_above_lcpl_on_the_sheet_is_never_touched(monkeypatch):
+    sheet(monkeypatch, rook=[["SGT", "boss", "B B", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "B | boss", g.r("Lance Corporal"))
+    g.members = [m]
+    await rs.sync_players(g, ["boss"], "test")
+    assert m.names() == ["Lance Corporal"]
+
+
+def test_lance_corporal_is_not_senior():
+    assert not rs.is_senior_role(Role(1, "Lance Corporal", 1))
+    assert rs.is_senior_role(Role(2, "Corporal", 1)) and rs.is_senior_role(Role(3, "NCO", 1))
+    assert not rs.is_senior_role(Role(4, "Recon Squad", 1)) and not rs.is_senior_role(Role(5, "Ancillary Company", 1))
+
+
+def test_preview_lists_only_changes_and_counts_the_rest():
+    lines = syncroles.preview_lines(
+        [rs.RoleChange("a", add=[Role(1, "Private", 1)]),
+         rs.RoleChange("b"), rs.RoleChange("c", senior=True), rs.RoleChange("d", skipped_higher=True)],
+        missing=["x", "y"], ambiguous=[])
+    assert lines[0] == "**1** member to update" and lines[2] == "🎭 **a** +Private"
+    assert lines[-1] == ("-# 1 already correct · 1 Corporal or above — left alone · "
+                         "1 ranked higher in Discord than on the sheet — left alone · 2 not found in Discord")
