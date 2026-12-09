@@ -30,43 +30,57 @@ MAX_EP_PER_LOG = 5
 MAX_TP_PER_LOG = 5
 MAX_MP_PER_LOG = 5
 
-# ── Compiled patterns (case-insensitive) ─────────────────────────────
-# Accepts "Username: X", "User name - X", "Roblox username = X", "IGN: X", "User: X"
-_RE_USERNAME = re.compile(
-    r"^[^\w\n]*(?:\d+[.)][ \t]*)?(?:roblox[ \t]*)?(?:user[ \t]*name|user|ign)[ \t]*(?:[:=]|[ \t][-–—])[ \t]*(.+)",
-    re.IGNORECASE | re.MULTILINE,
-)
-# Accepts "Lore name: X", "Lorename - X", "Lore: X"
-_RE_LORE     = re.compile(
-    r"^[^\w\n]*(?:\d+[.)][ \t]*)?lore[ \t]*(?:name)?[ \t]*(?:[:=]|[ \t][-–—])[ \t]*(.+)",
-    re.IGNORECASE | re.MULTILINE,
-)
+# ── Labels ───────────────────────────────────────────────────────────
+# Between a label and its value people write ":", "=", " - ", "->", or nothing but a space
+# after a colon-less label is NOT accepted for names (too easy to misread a sentence).
+_SEP = r"[ \t]*(?:[:=]|->|→|[ \t][-–—>])[ \t]*"
+_LINE_START = r"^[^\w\n]*(?:\d+[.)][ \t]*)?"
 
-# Match both "EP: 2" / "EP 2" AND "2 EP" / "2EP" (same line only)
-_RE_EP       = re.compile(r"(?:\bEP[ \t]*:?[ \t]*([+-]?\d+)|([+-]?\d+)[ \t]*EP\b)", re.IGNORECASE)
-_RE_TP       = re.compile(r"(?:\bTP[ \t]*:?[ \t]*([+-]?\d+)|([+-]?\d+)[ \t]*TP\b)", re.IGNORECASE)
-_RE_MP       = re.compile(r"(?:\bMP[ \t]*:?[ \t]*([+-]?\d+)|([+-]?\d+)[ \t]*MP\b)", re.IGNORECASE)
+_USER_LABEL = (r"(?:(?:roblox|rblx|rbx)[ \t]*)?"
+               r"(?:user[ \t]*name|username|user|ign|in[- \t]?game(?:[ \t]*name)?|player|roblox|rblx|rbx)")
+_LORE_LABEL = (r"(?:lore[ \t]*(?:name)?|character(?:[ \t]*name)?|char[ \t]*name|rp[ \t]*name"
+               r"|in[- \t]?character(?:[ \t]*name)?)")
+_LIST_LABEL = r"(?:attendees|attended|participants|present|players|members|usernames|users|recruits)"
+
+_RE_USERNAME = re.compile(_LINE_START + _USER_LABEL + _SEP + r"(.+)", re.IGNORECASE | re.MULTILINE)
+_RE_LORE = re.compile(_LINE_START + _LORE_LABEL + _SEP + r"(.+)", re.IGNORECASE | re.MULTILINE)
+_RE_LIST = re.compile(_LINE_START + _LIST_LABEL + r"[ \t]*(?:\(\d+\))?" + _SEP + r"(.+)",
+                      re.IGNORECASE | re.MULTILINE)
+
+# Any label word, used to split one-line logs: "Username: X | Lore: Y | EP: 2"
+_ANY_LABEL = (rf"(?:{_USER_LABEL}|{_LORE_LABEL}|{_LIST_LABEL}|ep|tp|mp|proof|notes?|rank|reason|"
+              r"event|date|time|host(?:ed)?(?:[ \t]*by)?)")
+_INLINE_SPLIT = re.compile(rf"[ \t]+[|/;•·][ \t]+(?={_ANY_LABEL}\b)", re.IGNORECASE)
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+# ── Stats ────────────────────────────────────────────────────────────
+_NUM = r"([+-]?\d+(?:[.,]\d+)?)"
+_FILLER = r"(?:[ \t]+(?:earned|gained|given|awarded|amount|total|points?|pts|received|recieved|added|gain))?"
+_LABEL_FIRST = {
+    k: re.compile(rf"\b{k}\b{_FILLER}[ \t]*(?:[:=]|->|→|[ \t][-–—][ \t])?[ \t]*(?:[x×][ \t]*)?{_NUM}", re.IGNORECASE)
+    for k in ("EP", "TP", "MP")
+}
+_NUMBER_FIRST = {k: re.compile(rf"(?:(?<![\w.])|(?<=[x×])){_NUM}[ \t]*(?:[x×][ \t]*)?{k}\b", re.IGNORECASE)
+                 for k in ("EP", "TP", "MP")}
+# kept for callers that only want to know whether a line holds a stat
+_RE_EP = re.compile(rf"\bEP\b|\dEP\b", re.IGNORECASE)
+_RE_TP = re.compile(rf"\bTP\b|\dTP\b", re.IGNORECASE)
+_RE_MP = re.compile(rf"\bMP\b|\dMP\b", re.IGNORECASE)
 
 
-def _extract_stat(match) -> int:
-    """Get the number from whichever group matched (group 1 or group 2)."""
-    if match is None:
-        return 0
-    return int(match.group(1) or match.group(2))
+def _number(text: str):
+    value = float(text.replace(",", "."))
+    return int(value) if value.is_integer() else value
 
 
-_LABEL_FIRST = {k: re.compile(rf"\b{k}[ \t]*:?[ \t]*([+-]?\d+)", re.IGNORECASE) for k in ("EP", "TP", "MP")}
-_NUMBER_FIRST = {k: re.compile(rf"([+-]?\d+)[ \t]*{k}\b", re.IGNORECASE) for k in ("EP", "TP", "MP")}
-
-
-def _find_stats(text: str) -> dict[str, int | None]:
+def _find_stats(text: str) -> dict:
     """
     EP/TP/MP in *text*; the first value found for each wins. Each line is read
     in ONE direction — "EP: 2 TP: 1" (number after label) or "2 EP 1 TP"
-    (number before label) — whichever the line starts with. Mixing both on a
-    line used to read "EP: 2 TP: 1" as TP 2.
+    (number before label) — whichever the line starts with. Half points
+    ("TP: 0.5") are kept.
     """
-    found: dict[str, int | None] = {"EP": None, "TP": None, "MP": None}
+    found: dict = {"EP": None, "TP": None, "MP": None}
     for line in text.splitlines():
         after = {k: r.search(line) for k, r in _LABEL_FIRST.items()}
         before = {k: r.search(line) for k, r in _NUMBER_FIRST.items()}
@@ -77,24 +91,71 @@ def _find_stats(text: str) -> dict[str, int | None]:
         use = after if first_before is None or (first_after is not None and first_after <= first_before) else before
         for k, m in use.items():
             if m and found[k] is None:
-                found[k] = int(m.group(1))
+                found[k] = _number(m.group(1))
     return found
 
-# Lines to skip when guessing username/lore from unlabelled format
-# _SKIP_START: skip if line STARTS with these (urls, stat labels, etc)
-_SKIP_START = re.compile(
-    r"^(ep|tp|mp|proof|rank|screenshot|image|http|www\.|\[|\!)",
-    re.IGNORECASE,
-)
-# _SKIP_EXACT: skip if line IS exactly one of these keywords
+
+def _has_stats(stats: dict) -> bool:
+    return any(v is not None for v in stats.values())
+
+
+# ── Unlabelled logs ("Smaxhy\nJessica Cruz\nEP 2") ───────────────────
+_SKIP_START = re.compile(r"^(ep|tp|mp|proof|rank|screenshot|image|http|www\.|\[|\!)", re.IGNORECASE)
 _SKIP_EXACT = re.compile(
-    r"^(bastion|rook|ancillary|ancilliary"
-    r"|charlie|delta|alpha|bravo"
+    r"^(bastion|rook|ancillary|ancilliary|charlie|delta|alpha|bravo"
     r"|peacekeeper|medical|research|cannoneer|valkyrie"
-    r"|training|event|scouted|exam|promo"
-    r"|squadron|detachment|command)$",
+    r"|training|event|scouted|exam|promo|squadron|detachment|command)$",
     re.IGNORECASE,
 )
+# A title line ("Training Log", "Rook Patrol Log", "Event: Raid") is never a player
+_HEADER_WORDS = re.compile(
+    r"\b(log|logs|training|patrol|event|raid|session|host|hosted|attendance|report|shift|"
+    r"date|time|notes?|summary|results?|debrief|tryout|drill|lesson|deployment)\b",
+    re.IGNORECASE,
+)
+_ROBLOX_NAME = re.compile(r"^(?=.{3,20}$)[A-Za-z0-9]+(?:_[A-Za-z0-9]+)?$")
+
+
+def _plain_lines(text: str) -> list[str]:
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip().rstrip(":").strip()
+        if not stripped or _SKIP_START.match(stripped) or _SKIP_EXACT.match(stripped):
+            continue
+        if _has_stats(_find_stats(stripped)):
+            continue
+        if _RE_USERNAME.match(stripped) or _RE_LORE.match(stripped) or _RE_LIST.match(stripped):
+            continue
+        if line.strip().endswith(":") or _HEADER_WORDS.search(stripped):
+            continue
+        out.append(stripped)
+    return out
+
+
+def _guess_names(text: str) -> tuple[str | None, str | None]:
+    """(username, lore) from an unlabelled log. Roblox usernames have no spaces,
+    so a single-word line is preferred as the username, wherever it is."""
+    lines = _plain_lines(text)
+    if not lines:
+        return None, None
+    # "Smaxhy - Jessica Cruz" / "Jessica Cruz | Smaxhy" on one line → two parts
+    if len(lines) == 1 and re.search(r"\s[-–—|/]\s", lines[0]):
+        parts = [p.strip() for p in re.split(r"\s[-–—|/]\s", lines[0]) if p.strip()]
+        if any(_ROBLOX_NAME.match(p) for p in parts):
+            lines = parts
+    user = next((l for l in lines if _ROBLOX_NAME.match(l)), lines[0])
+    others = [l for l in lines if l != user]
+    lore = next((l for l in others if " " in l), others[0] if others else None)
+    return user, lore
+
+
+# ── Preparing the text ───────────────────────────────────────────────
+
+def _prepare(content: str) -> str:
+    """Drop markdown and links; put one-line logs ("A: x | B: y") on separate lines."""
+    text = strip_markdown(content)
+    text = _URL.sub(" ", text)
+    return _INLINE_SPLIT.sub("\n", text)
 
 
 def _clamp(value: int, limit: int) -> int:
@@ -106,135 +167,90 @@ def _clamp(value: int, limit: int) -> int:
     return value
 
 
+def _make(username: str | None, lore: str | None, stats: dict) -> ParsedLog | None:
+    username = clean_name(username or "")
+    if not username or len(username.split()) > 4:   # a sentence, not a name
+        return None
+    return ParsedLog(
+        username=username,
+        lore_name=(clean_name(lore) or None) if lore else None,
+        ep=stats["EP"] or 0,
+        tp=stats["TP"] or 0,
+        mp=stats["MP"] or 0,
+    )
+
+
+def _parse_one(text: str) -> ParsedLog | None:
+    stats = _find_stats(text)
+    if not _has_stats(stats):
+        return None
+    m_user = _RE_USERNAME.search(text)
+    m_lore = _RE_LORE.search(text)
+    if m_user:
+        return _make(m_user.group(1), m_lore.group(1) if m_lore else None, stats)
+    user, lore = _guess_names(text)
+    if m_lore:
+        lore = m_lore.group(1)
+    return _make(user, lore, stats)
+
+
 def parse_log(content: str) -> ParsedLog | None:
     """
-    Attempt to parse a Discord message into a structured log.
-
-    Returns a ParsedLog on success or None if the message isn't
-    a recognisable player-activity log.
-
-    Minimum requirements for a valid log:
-        - Username present (labelled or first line)
-        - At least one of EP / TP / MP present
+    One player's log from a Discord message, or None if it isn't a log.
+    Needs a username (labelled, or guessed from an unlabelled line) and at
+    least one of EP / TP / MP.
     """
     if not content or len(content) < 5:
         return None
+    return _parse_one(_prepare(content))
 
-    # "**Username:** Smaxhy" / "__EP:__ 2" — drop Discord formatting first,
-    # otherwise the markdown ends up inside the name or hides the stat.
-    content = strip_markdown(content)
 
-    # At least one stat must be present for this to be a log
-    stats = _find_stats(content)
-    if all(v is None for v in stats.values()):
-        return None
-
-    # ── Try Format A: labelled "Username: xxx" ───────────────────
-    m_user = _RE_USERNAME.search(content)
-    m_lore = _RE_LORE.search(content)
-
-    username = None
-    lore_name = None
-
-    if m_user:
-        username = m_user.group(1).strip()
-        lore_name = m_lore.group(1).strip() if m_lore else None
-    else:
-        # ── Format B: unlabelled — guess from plain lines ────────
-        # Get non-empty lines that aren't stat lines or URLs
-        lines = content.strip().split("\n")
-        plain_lines = []
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if _SKIP_START.match(stripped):
-                continue
-            if _SKIP_EXACT.match(stripped):
-                continue
-            # Skip lines that are just stats like "EP: 2" or "1 ep 1 tp"
-            if re.match(r"^([+-]?\d+\s*[A-Z]{2}|[A-Z]{2}\s*:?\s*[+-]?\d+)$", stripped, re.IGNORECASE):
-                continue
-            # Skip lines containing any EP/TP/MP pattern (even mixed like "1 ep 1 tp")
-            if _RE_EP.search(stripped) or _RE_TP.search(stripped) or _RE_MP.search(stripped):
-                continue
-            # Skip lines that look like labelled fields
-            if _RE_USERNAME.match(stripped) or _RE_LORE.match(stripped):
-                continue
-            plain_lines.append(stripped)
-
-        if plain_lines:
-            username = plain_lines[0]
-            if len(plain_lines) >= 2:
-                lore_name = plain_lines[1]
-
-    if not username:
-        return None
-
-    # Clean up — stray "@", quotes, trailing colons, extra whitespace
-    username = clean_name(username)
-    lore_name = clean_name(lore_name) or None if lore_name else None
-    if not username:
-        return None
-
-    # Skip if username looks like a sentence (too many words = probably chat)
-    if len(username.split()) > 4:
-        return None
-
-    ep = stats["EP"] or 0
-    tp = stats["TP"] or 0
-    mp = stats["MP"] or 0
-
-    return ParsedLog(
-        username=username,
-        lore_name=lore_name,
-        ep=ep,
-        tp=tp,
-        mp=mp,
-    )
+def _list_names(value: str) -> list[str]:
+    """Names from "A, B and C" / "A B C" / "@A, @B"."""
+    parts = re.split(r"[,\n]|\band\b|[ \t]+", value)
+    names = []
+    for part in parts:
+        name = clean_name(part)
+        if name and _ROBLOX_NAME.match(name) and name not in names:
+            names.append(name)
+    return names
 
 
 def parse_logs(content: str) -> list[ParsedLog]:
     """
-    Every player in a message. A log can list several players, each starting
-    with their own "Username:" line:
-
-        Username: Smaxhy        ← player 1
-        Lore name: Jessica Cruz
-        EP: 2
-        Username: Foxy          ← player 2
-        EP: 1  TP: 1
-
-    Stats written before the first "Username:" line apply to every player who
-    has none of their own (a shared "EP: 2 / TP: 1" header for an event).
-    A message with one (or no) "Username:" line is read exactly as parse_log.
+    Every player in a message:
+      • one player (labelled or unlabelled) — same as parse_log;
+      • several "Username:" sections, each with its own EP/TP/MP; stats
+        written before the first "Username:" apply to anyone without their own;
+      • an attendee list — "Attendees: A, B, C" — everyone gets the log's stats.
     """
     if not content or len(content) < 5:
         return []
-    text = strip_markdown(content)
+    text = _prepare(content)
+
+    m_list = _RE_LIST.search(text)
+    if m_list and not _RE_USERNAME.search(text):
+        stats = _find_stats(text[: m_list.start()] + "\n" + text[m_list.end():])
+        names = _list_names(m_list.group(1))
+        if names and _has_stats(stats):
+            return [ParsedLog(username=n, lore_name=None, ep=stats["EP"] or 0, tp=stats["TP"] or 0,
+                              mp=stats["MP"] or 0) for n in names]
+
     starts = [m.start() for m in _RE_USERNAME.finditer(text)]
     if len(starts) <= 1:
-        single = parse_log(content)
+        single = _parse_one(text)
         return [single] if single else []
 
-    header = text[: starts[0]]
-    shared = _find_stats(header)
+    shared = _find_stats(text[: starts[0]])
     logs: list[ParsedLog] = []
     for i, start in enumerate(starts):
         block = text[start: starts[i + 1] if i + 1 < len(starts) else len(text)]
         own = _find_stats(block)
-        stats = own if any(v is not None for v in own.values()) else shared
-        if all(v is None for v in stats.values()):
-            continue  # no points for this player anywhere
-        username = clean_name(_RE_USERNAME.search(block).group(1))
-        if not username or len(username.split()) > 4:
+        stats = own if _has_stats(own) else shared
+        if not _has_stats(stats):
             continue
         m_lore = _RE_LORE.search(block)
-        logs.append(ParsedLog(
-            username=username,
-            lore_name=(clean_name(m_lore.group(1)) or None) if m_lore else None,
-            ep=stats["EP"] or 0,
-            tp=stats["TP"] or 0,
-            mp=stats["MP"] or 0,
-        ))
+        log = _make(_RE_USERNAME.search(block).group(1), m_lore.group(1) if m_lore else None, stats)
+        if log:
+            logs.append(log)
     return logs

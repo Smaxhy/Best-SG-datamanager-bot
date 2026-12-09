@@ -191,8 +191,8 @@ def test_unlabelled_skips_keywords_urls_and_stat_lines():
 def test_unlabelled_lore_label_without_username_label():
     result = parse_log("Smaxhy\nLore name: Jessica Cruz\nEP: 1")
     assert result.username == "Smaxhy"
-    # Lore label is only read in the labelled format
-    assert result.lore_name is None
+    # A labelled lore line is read even when the username line isn't labelled
+    assert result.lore_name == "Jessica Cruz"
 
 
 def test_unlabelled_only_stats_has_no_username():

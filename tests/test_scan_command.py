@@ -177,21 +177,24 @@ async def test_channel_unlocked_even_if_scan_crashes(monkeypatch):
     assert scan_cmd._scans_running == set()
 
 
-async def test_long_flag_list_is_split(monkeypatch):
+async def test_long_breakdown_is_split_under_discords_limit(monkeypatch):
     async def flagged_scan(channel, user, excluded_names=None, force=False):
         result = ScanResult(channel_name=channel.name)
-        result.flagged_messages = [f"⚠️ Lore mismatch {i} " + "z" * 150 for i in range(25)]
+        for i in range(25):
+            result.flags.append({"kind": "lore", "message_id": i, "link": "",
+                                 "text": f"⚠️ Lore mismatch for **P{i}** — Sheet: *{'z' * 60}* / Log: *{'y' * 60}*"})
         return result
 
     monkeypatch.setattr(scan_cmd, "run_scan", flagged_scan)
     callback = _scan_callback()
     inter = _interaction()
     await callback(inter, FakeTextChannel())
-    embed, *texts = inter.followup.sent
-    assert isinstance(embed, discord.Embed)
-    assert len(texts) >= 2
-    assert all(len(t) <= 2000 for t in texts)
-    assert texts[-1].endswith("… and 5 more")
+    texts = inter.followup.sent
+    assert len(texts) >= 2 and all(len(t) <= 2000 for t in texts)
+    joined = "\n".join(texts)
+    assert "📊 **Scan of #rook-logs**" in texts[0]
+    assert "**⚠️ Lore name doesn't match the sheet (25)**" in joined
+    assert "• **P24** — sheet *" in joined
 
 
 async def test_no_permission(monkeypatch):

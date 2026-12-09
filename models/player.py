@@ -63,6 +63,9 @@ class ScanResult:
     deletable: list = field(default_factory=list)  # logs fully counted (✅), nothing held back — safe to delete
     credited: list = field(default_factory=list)   # "Bob +2 EP +1 TP" for each new credit
     credited_players: list = field(default_factory=list)  # sheet usernames credited this scan
+    credit_rows: list = field(default_factory=list)  # {"username", "ep", "tp", "mp", "message_id", "link"}
+    flags: list = field(default_factory=list)        # {"kind", "text", "message_id", "link"}
+    new_flag_ids: list = field(default_factory=list) # message ids flagged ⚠️ for the first time
     new_flag_lines: list = field(default_factory=list)  # what went wrong, for logs flagged for the first time
     flagged_messages: list = field(default_factory=list)
     issues: list = field(default_factory=list)  # list[ScanIssue]

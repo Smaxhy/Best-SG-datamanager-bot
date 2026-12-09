@@ -51,7 +51,7 @@ async def test_unreadable_logs_are_flagged_kept_and_reported(monkeypatch):
 
     assert garbled.mine() == ["⚠️"] and chat.mine() == []
     assert channel.deleted == [1]                         # garbled log kept for a human
-    assert "❓ Couldn't read this log: “bob did great 2ep maybe”" in audit[0]
+    assert "**❓ Couldn't read the log (1)**\n• “bob did great 2ep maybe”" in audit[0]
 
 
 async def test_scan_summary_counts_unreadable(monkeypatch):
@@ -64,12 +64,12 @@ async def test_scan_summary_counts_unreadable(monkeypatch):
 # ── /logcount ────────────────────────────────────────────────────────
 
 async def test_logcount_ranks_players_and_flags_heavy_loggers(monkeypatch):
-    await _credit("Spammer", 12)
+    await _credit("Spammer", 25)
     await _credit("Normal", 2)
     inter = _inter()
     await _cb(insights, "logcount")(inter, 1, None)
     out = "\n".join(inter.sent)
-    assert "1. **Spammer** — 12 log(s)" in out and "🚨" in out.split("\n")[1]
+    assert "1. **Spammer** — 25 log(s)" in out and "🚨" in out.split("\n")[1]
     assert "2. **Normal** — 2 log(s)" in out and "🚨" not in [l for l in out.split("\n") if "Normal" in l][0]
 
 
@@ -98,16 +98,18 @@ async def test_alert_fires_once_and_again_only_if_it_keeps_going(monkeypatch):
         posted.append(text)
 
     monkeypatch.setattr(db, "audit_hook", hook)
-    await _credit("Spammer", 6)
+    await _credit("Spammer", 11)
     await scan.check_log_alerts(["Spammer"])
-    assert len(posted) == 1 and "**Spammer** has had **6 logs** counted in the last 24h (limit 5)" in posted[0]
+    assert len(posted) == 1 and posted[0].startswith("# 🚨 High log activity\n")
+    assert "**Spammer** has had **11 logs** counted in the last **24h** (alert level: 10)" in posted[0]
+    assert "nothing was blocked" in posted[0]
     await scan.check_log_alerts(["Spammer"])
     assert len(posted) == 1                                  # no repeat for the same count
     await db.record_entry(message_id=99999, channel_id=5, scan_id=2, player_key="spammer", username="Spammer",
                           lore_name=None, sheet_name="[D] ROOK", ep=1, tp=0, mp=0, status="success",
                           dm_id=9, dm_name="Max")
     await scan.check_log_alerts(["Spammer"])
-    assert len(posted) == 2 and "**7 logs**" in posted[1]
+    assert len(posted) == 2 and "**12 logs**" in posted[1]
 
 
 async def test_alert_respects_the_limit_and_can_be_turned_off(monkeypatch):
@@ -118,11 +120,11 @@ async def test_alert_respects_the_limit_and_can_be_turned_off(monkeypatch):
 
     monkeypatch.setattr(db, "audit_hook", hook)
     await _credit("Busy", 4)
-    assert await scan.check_log_alerts(["Busy"]) == []        # 4 ≤ 5
+    assert await scan.check_log_alerts(["Busy"]) == []        # 4 ≤ 10 (default)
 
     inter = _inter(role=11)
     await _cb(admin, "logalert")(inter, 3, 24)
-    assert "more than **3** logs" in inter.sent[0]
+    assert "more than **3** logs" in inter.sent[0] and "Nothing is blocked" in inter.sent[0]
     assert len(await scan.check_log_alerts(["Busy"])) == 1
 
     scan._alerted.clear()
@@ -140,7 +142,7 @@ async def test_logalert_is_staff_only():
 
 async def test_a_scan_triggers_the_alert(monkeypatch):
     install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "Bob", "Bob Jones", "1", "0", "0"]]))
-    await _credit("Bob", 5)
+    await _credit("Bob", 10)
     posted = []
 
     async def hook(text):
@@ -149,4 +151,4 @@ async def test_a_scan_triggers_the_alert(monkeypatch):
     monkeypatch.setattr(db, "audit_hook", hook)
     await scan.run_scan(DeletingChannel([Msg(1, "Username: Bob\nEP: 1")]),
                         SimpleNamespace(id=42, bot=False, __str__=lambda s: "Max"))
-    assert any("🚨 **Bob** has had **6 logs**" in p for p in posted)
+    assert any("**Bob** has had **11 logs**" in p for p in posted)

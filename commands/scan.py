@@ -15,6 +15,7 @@ import config
 from parser.names import name_key
 from services.discord_service import run_scan
 from services import database_service as db
+from services.scan_report import breakdown
 
 logger = logging.getLogger("bot.cmd.scan")
 
@@ -165,39 +166,9 @@ async def _scan(
     dm_week = await get_dm_current_week(interaction.user.id)
     weekly_total = dm_week.logs_processed if dm_week else 0
 
-    # ── Build summary embed ──────────────────────────────────
-    embed = discord.Embed(
-        title="📊 Scan Complete",
-        colour=discord.Colour.green() if result.errors == 0 else discord.Colour.orange(),
-    )
-    embed.add_field(name="Channel", value=f"#{result.channel_name}", inline=True)
-    embed.add_field(name="Time range", value=f"Last {config.SCAN_HOURS} hours", inline=True)
-    embed.add_field(name="Data Manager", value=interaction.user.mention, inline=True)
-    embed.add_field(name="Messages checked", value=str(result.messages_checked), inline=True)
-    embed.add_field(name="Valid logs found", value=str(result.valid_logs), inline=True)
-    embed.add_field(name="New logs processed", value=str(result.new_processed), inline=True)
-    embed.add_field(name="Already processed", value=str(result.already_processed), inline=True)
-    embed.add_field(name="Players updated", value=str(result.players_updated), inline=True)
-    embed.add_field(name="Players not found", value=str(result.players_not_found), inline=True)
-    embed.add_field(name="Invalid logs", value=str(result.invalid_logs), inline=True)
-    embed.add_field(name="Couldn't read", value=str(result.unreadable), inline=True)
-    embed.add_field(name="Lore mismatches", value=str(result.lore_mismatches), inline=True)
-    embed.add_field(name="Errors", value=str(result.errors), inline=True)
-    embed.add_field(name="EP added", value=f"+{result.ep_added}", inline=True)
-    embed.add_field(name="TP added", value=f"+{result.tp_added}", inline=True)
-    embed.add_field(name="MP added", value=f"+{result.mp_added}", inline=True)
-    embed.add_field(
-        name="Your weekly score",
-        value=f"**{weekly_total}** logs this week",
-        inline=False,
-    )
-
-    await _send(interaction, embed=embed)
-
-    # ── Flagged items (sent separately so the embed stays clean)
-    if result.flagged_messages:
-        lines = result.flagged_messages[:20]
-        if len(result.flagged_messages) > 20:
-            lines.append(f"… and {len(result.flagged_messages) - 20} more")
-        for chunk in chunk_lines("**Flagged items:**", lines):
-            await _send(interaction, chunk)
+    # ── Clean breakdown: totals, each player credited, problems grouped by kind ──
+    header = (f"📊 **Scan of #{result.channel_name}** — last {config.SCAN_HOURS}h · by {interaction.user.mention}")
+    lines = breakdown(result)
+    lines += ["", f"-# {result.messages_checked} messages checked · your weekly score: {weekly_total} logs"]
+    for chunk in chunk_lines(header, lines):
+        await _send(interaction, chunk, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
