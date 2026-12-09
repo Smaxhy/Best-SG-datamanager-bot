@@ -109,6 +109,21 @@ async def entry_status(message_id: int, player_key: str) -> str | None:
         return legacy
 
 
+async def message_has_skips(message_id: int) -> bool:
+    """Was anyone in this log skipped (rank lock / training ban) rather than credited?"""
+    async with async_session() as session:
+        row = (await session.execute(
+            select(LogEntry.id).where(LogEntry.message_id == message_id, LogEntry.status != "success")
+        )).scalar()
+        if row is not None:
+            return True
+        legacy = (await session.execute(
+            select(ProcessedLog.id).where(ProcessedLog.discord_message_id == message_id,
+                                          ProcessedLog.status != "success")
+        )).scalar()
+        return legacy is not None
+
+
 async def record_entry(**fields) -> bool:
     """Save a LogEntry. False if this message+player was already recorded."""
     async with async_session() as session:

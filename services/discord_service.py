@@ -181,7 +181,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     status = await db.entry_status(message.id, key)
     if status == "success" or (status and not force):
         result.already_processed += 1
-        return "done"
+        return "done" if status == "success" else "held"
     if status:  # force: re-check a player skipped for a rank lock / training ban
         await db.delete_entry(message.id, key)
 
@@ -221,7 +221,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
             username=player.username, lore_name=parsed.lore_name, sheet_name=player.sheet_name,
             ep=0, tp=0, mp=0, status=status_name, dm_id=dm_user.id, dm_name=str(dm_user),
         )
-        return "done"
+        return "held"  # not credited on purpose — keep the log so it can be re-checked later
 
     # ── Ranklock / training ban — recorded so the log isn't flagged again ──
     lock = await db.is_ranklocked(player.username)
@@ -315,16 +315,23 @@ async def run_scan(
         if not force and _reacted(message, DONE):
             result.valid_logs += len(logs)
             result.already_processed += len(logs)
+            if not await db.message_has_skips(message.id):
+                result.deletable.append(message)
             continue
 
-        state = messages.setdefault(message.id, {"message": message, "flagged": False, "new": 0})
+        state = messages.setdefault(message.id, {"message": message, "flagged": False, "held": False, "new": 0,
+                                                 "lines": []})
+        before = len(result.flagged_messages)
         for parsed in logs:
             outcome = await _check_player(parsed, message, channel, dm_user, excluded_names, force,
                                           cache, result, scan_id)
             if outcome == "flag":
                 state["flagged"] = True
+            elif outcome == "held":
+                state["held"] = True
             elif isinstance(outcome, tuple):
                 pending.append((message, parsed, outcome[0], outcome[1]))
+        state["lines"] += result.flagged_messages[before:]
 
     # ── Update Google Sheets (one read + one write per tab) ─────
     errors = await sheets.apply_stat_changes(
@@ -336,9 +343,9 @@ async def run_scan(
         if exc is not None:
             logger.error("Failed to update sheets for '%s': %s", parsed.username, exc)
             result.errors += 1
-            result.flagged_messages.append(
-                f"⚠️ Sheet update failed for **{parsed.username}**: {exc}"
-            )
+            line = f"⚠️ Sheet update failed for **{parsed.username}**: {exc}"
+            result.flagged_messages.append(line)
+            state["lines"].append(line)
             state["flagged"] = True
             continue
 
@@ -354,6 +361,8 @@ async def run_scan(
             continue
 
         state["new"] += 1
+        result.credited.append(f"**{player.username}** " + " ".join(
+            f"+{v:g} {k}" for k, v in (("EP", parsed.ep), ("TP", parsed.tp), ("MP", parsed.mp)) if v) or "+0")
         result.new_processed += 1
         result.ep_added += parsed.ep
         result.tp_added += parsed.tp
@@ -367,7 +376,11 @@ async def run_scan(
             await db.increment_dm_score(dm_user.id, str(dm_user), logs=1)
         if state["flagged"] and not _reacted(state["message"], FLAG):
             result.new_flags += 1
+            link = getattr(state["message"], "jump_url", "")
+            result.new_flag_lines += [line + (f" — {link}" if link else "") for line in state["lines"]]
         await _mark(state["message"], FLAG if state["flagged"] else DONE, bot_member)
+        if not state["flagged"] and not state["held"]:
+            result.deletable.append(state["message"])
 
     result.players_updated = len(players_touched)
 

@@ -202,7 +202,7 @@ async def test_autoscan_runs_when_due_and_reports_to_audit(monkeypatch):
     now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
     assert await admin.run_due_autoscans(bot, now) == 1
     assert rook.cell(2, 8) == "3"
-    assert posted and "Auto-scan **#rook-logs**: 1 log(s) credited (EP +2" in posted[0]
+    assert posted == ["🤖 Auto-scan **#rook-logs**\n✅ **Credited (1)** — EP +2, TP +0, MP +0\n• **Bob** +2 EP"]
     # the bot doesn't get DM leaderboard credit
     assert await db.get_dm_current_week(1) is None
 
@@ -219,17 +219,17 @@ async def test_autoscan_commands(monkeypatch):
 
     inter = _inter(role=11)
     await add(inter, ch, every_20)
-    assert "every **20 minutes**" in inter.sent[0] and "No report channel" in inter.sent[0]
-    assert (await admin.load_autoscans()) == {"500": {"minutes": 20, "last": None}}
+    assert "every **20 minutes**" in inter.sent[0] and "No audit channel set" in inter.sent[0]
+    assert (await admin.load_autoscans()) == {"500": {"minutes": 20, "last": None, "delete": True}}
 
     inter = _inter(role=11)
     await add(inter, ch, app_commands.Choice(name="1 hour", value=60), report)
     assert "Results go to <#600>" in inter.sent[0]
-    assert (await admin.load_autoscans()) == {"500": {"minutes": 60, "last": None, "report": "600"}}
+    assert (await admin.load_autoscans()) == {"500": {"minutes": 60, "last": None, "delete": True, "report": "600"}}
 
     inter = _inter(role=11)
     await show(inter)
-    assert "<#500> every **1h** → <#600>" in inter.sent[0]
+    assert "<#500> every **1h** → audit channel + <#600> · 🗑️ deletes counted logs" in inter.sent[0]
     inter = _inter(role=11)
     await remove(inter, ch)
     assert await admin.load_autoscans() == {}
@@ -265,7 +265,8 @@ async def test_autoscan_every_20_minutes_posts_to_its_report_channel_and_never_r
     t0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
     assert await admin.run_due_autoscans(bot, t0) == 1
     assert len(posted) == 1
-    assert "1 log(s) credited (EP +2" in posted[0] and "⚠️ 1 new log(s) need a look" in posted[0]
+    assert "• **Bob** +2 EP" in posted[0] and "⚠️ **Needs a look (1 log(s))**" in posted[0]
+    assert "Player not found — Username: **Ghost**" in posted[0]
 
     assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=10)) == 0    # not due
     assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=20)) == 1    # due again…
@@ -282,3 +283,94 @@ async def test_roster_finds_exam_and_scouted_on_the_real_ancillary(monkeypatch):
     assert by_name["billyyomom12"]["exam"] is True and by_name["billyyomom12"]["scouted"] is True
     assert by_name["m_egalania"]["exam"] is False and by_name["m_egalania"]["scouted"] is False
     assert by_name["billyyomom12"]["rank"] == "RCT"
+
+
+# ── deleting counted logs + logging everything to the audit channel ──
+
+class DeletingChannel(LogChannel):
+    def __init__(self, messages):
+        super().__init__(messages)
+        self.name = "rook-logs"
+        self.deleted = []
+
+    async def delete_messages(self, messages):
+        self.deleted += [m.id for m in messages]
+        self._messages = [m for m in self._messages if m not in messages]
+
+
+async def _autoscan_once(monkeypatch, channel, delete=True, audit_too=True):
+    audit, report = [], []
+
+    async def hook(text):
+        audit.append(text)
+
+    monkeypatch.setattr(db, "audit_hook", hook)
+    if audit_too:
+        await db.set_setting(admin.AUDIT_KEY, "900")
+
+    class Report:
+        id = 600
+
+        async def send(self, text, **kw):
+            report.append(text)
+
+    chans = {channel.id: channel, 600: Report()}
+    bot = SimpleNamespace(get_channel=lambda cid: chans.get(cid),
+                          user=SimpleNamespace(id=1, bot=True, __str__=lambda s: "Bot"))
+    await admin.save_autoscans({str(channel.id): {"minutes": 20, "last": None, "report": "600", "delete": delete}})
+    await admin.run_due_autoscans(bot, datetime(2026, 12, 1, 12, tzinfo=timezone.utc))
+    return audit, report
+
+
+async def test_counted_logs_are_deleted_and_problem_logs_kept(monkeypatch):
+    install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "Bob", "Bob Jones", "1", "0", "0"],
+                                                    ["PVT", "Locky", "L L", "0", "0", "0"]]))
+    await db.ranklock_player("Locky", 1, "NCO")
+    good = Msg(1, "Username: Bob\nEP: 2")
+    bad = Msg(2, "Username: Ghost\nEP: 1")
+    locked = Msg(3, "Username: Locky\nEP: 1")
+    old_tick = Msg(4, "Username: Bob\nTP: 1")
+    old_tick.reactions.append(SimpleNamespace(emoji="✅", me=True))     # counted by an earlier /scan
+    channel = DeletingChannel([good, bad, locked, old_tick])
+
+    audit, report = await _autoscan_once(monkeypatch, channel)
+
+    assert sorted(channel.deleted) == [1, 4]                  # counted ones gone
+    assert [m.id for m in channel._messages] == [2, 3]        # went wrong / held back: kept
+    text = audit[0]
+    assert "• **Bob** +2 EP" in text and "Ghost" in text and "🗑️ **Deleted 2 counted log(s)**" in text
+    assert report == audit                                    # report channel gets the same
+
+
+async def test_delete_can_be_switched_off(monkeypatch):
+    install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "Bob", "Bob Jones", "1", "0", "0"]]))
+    channel = DeletingChannel([Msg(1, "Username: Bob\nEP: 2")])
+    audit, _ = await _autoscan_once(monkeypatch, channel, delete=False)
+    assert channel.deleted == [] and "Deleted" not in audit[0]
+
+
+async def test_report_channel_that_is_the_audit_channel_isnt_posted_twice(monkeypatch):
+    install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "Bob", "Bob Jones", "1", "0", "0"]]))
+    channel = DeletingChannel([Msg(1, "Username: Bob\nEP: 2")])
+    await db.set_setting(admin.AUDIT_KEY, "600")
+    audit, report = await _autoscan_once(monkeypatch, channel, audit_too=False)
+    assert len(audit) == 1 and report == []
+
+
+async def test_failed_bulk_delete_falls_back_to_one_by_one():
+    gone = []
+
+    class M:
+        def __init__(self, i):
+            self.id = i
+
+        async def delete(self):
+            gone.append(self.id)
+
+    class Chan:
+        name = "x"
+
+        async def delete_messages(self, msgs):
+            raise discord.HTTPException(SimpleNamespace(status=400, reason="old"), "too old")
+
+    assert await admin.delete_counted(Chan(), [M(1), M(2)]) == 2 and gone == [1, 2]
