@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from models import ProcessedLog, ScanHistory
+from models import LogEntry, ScanHistory
 from models.player import PlayerRow
 from services import database_service as db
 from services import discord_service as scan
@@ -61,9 +61,9 @@ class FakeSheets:
         return results
 
 
-async def _processed_rows() -> list[ProcessedLog]:
+async def _processed_rows() -> list[LogEntry]:
     async with db.async_session() as session:
-        return list((await session.execute(select(ProcessedLog))).scalars().all())
+        return list((await session.execute(select(LogEntry))).scalars().all())
 
 
 async def _run(messages, **kwargs):
@@ -97,7 +97,7 @@ async def test_valid_log_updates_sheet_and_records_everything(monkeypatch):
     assert result.flagged_messages == []
 
     (row,) = await _processed_rows()
-    assert (row.discord_message_id, row.username, row.ep_change, row.status) == (1, "Bob", 2, "success")
+    assert (row.message_id, row.username, row.ep, row.status) == (1, "Bob", 2, "success")
     week = await db.get_dm_current_week(42)
     assert (week.logs_processed, week.scans_completed) == (1, 1)
 
@@ -246,14 +246,25 @@ async def test_already_processed_messages_are_skipped(monkeypatch):
     assert len(fake.updates) == 1
 
 
-async def test_force_reapplies_but_does_not_double_record(monkeypatch):
+async def test_force_never_adds_points_twice(monkeypatch):
     fake = FakeSheets(monkeypatch, [_row()])
     await _run([message(1, LOG)])
     result = await _run([message(1, LOG)], force=True)
-    # Sheet is updated again, the DB insert hits the unique constraint and is counted as already processed
-    assert len(fake.updates) == 2
+    # Already credited → force does NOT write the points again
+    assert len(fake.updates) == 1
     assert result.already_processed == 1 and result.new_processed == 0
     assert len(await _processed_rows()) == 1
+
+
+async def test_force_rechecks_players_skipped_for_a_rank_lock(monkeypatch):
+    fake = FakeSheets(monkeypatch, [_row()])
+    await db.ranklock_player("Bob", 1, "NCO")
+    await _run([message(1, LOG)])
+    assert fake.updates == []
+    await db.unranklock_player("Bob")
+    assert (await _run([message(1, LOG)])).new_processed == 0          # normal scan: still skipped
+    result = await _run([message(1, LOG)], force=True)                 # force: now credited
+    assert result.new_processed == 1 and fake.updates == [("Bob", 2, 1, 0)]
 
 
 # ── Rank lock / training ban ─────────────────────────────────────────
@@ -265,7 +276,7 @@ async def test_ranklocked_player_is_skipped_and_recorded(monkeypatch):
     assert fake.updates == []
     assert result.flagged_messages == ["🔒 **Bob** is rank-locked (pending review) — EP/TP/MP skipped."]
     (row,) = await _processed_rows()
-    assert (row.status, row.ep_change) == ("skipped_ranklocked", 0)
+    assert (row.status, row.ep) == ("skipped_ranklocked", 0)
 
 
 async def test_timed_ranklock_blocks_scan(monkeypatch):

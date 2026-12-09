@@ -15,7 +15,7 @@ import discord
 
 import config
 from models.player import ParsedLog, ScanIssue, ScanResult
-from parser.log_parser import parse_log
+from parser.log_parser import parse_log, parse_logs
 from parser.names import clean_name, name_key
 from services import database_service as db
 from services import sheets_service as sheets
@@ -116,6 +116,149 @@ def _extract_text(message: discord.Message) -> str:
     return "\n".join(parts)
 
 
+DONE, FLAG = "✅", "⚠️"
+
+
+def _reacted(message, emoji: str) -> bool:
+    """Has the bot itself put *emoji* on this message?"""
+    return any(getattr(r, "me", False) and str(r.emoji) == emoji
+               for r in (getattr(message, "reactions", None) or []))
+
+
+async def _mark(message, emoji: str, bot_member) -> None:
+    """Leave ✅ (all counted) or ⚠️ (something flagged) on a log; never fails the scan."""
+    other = FLAG if emoji == DONE else DONE
+    try:
+        if not _reacted(message, emoji) and hasattr(message, "add_reaction"):
+            await message.add_reaction(emoji)
+        if _reacted(message, other) and bot_member is not None and hasattr(message, "remove_reaction"):
+            await message.remove_reaction(other, bot_member)
+    except discord.HTTPException:
+        logger.warning("Couldn't react to message %s (missing Add Reactions?).", getattr(message, "id", "?"))
+
+
+async def _check_player(parsed, message, channel, dm_user, excluded_names, force, cache, result, scan_id):
+    """
+    Run one player of a log through every check. Returns "flag" (needs a
+    human), "done" (already handled / skipped), or (player, key) to credit.
+    """
+    logger.info("Parsed log: user='%s', lore='%s', EP=%s TP=%s MP=%s (msg %s)",
+                parsed.username, parsed.lore_name, parsed.ep, parsed.tp, parsed.mp, message.id)
+
+    name_options = _username_options(parsed.username)
+    option_keys = {name_key(n) for n in name_options}
+    key = name_key(parsed.username)
+
+    # ── Blacklist check ──────────────────────────────────────
+    if option_keys & BLACKLISTED_USERNAMES:
+        return "done"
+    if parsed.lore_name and name_key(parsed.lore_name) in BLACKLISTED_LORE_NAMES:
+        return "done"
+
+    # ── Exclude check (per-scan exclusion) ─────────────────
+    if excluded_names:
+        if option_keys & excluded_names:
+            result.flagged_messages.append(f"⏭️ **{parsed.username}** excluded from this scan.")
+            return "flag"
+        if parsed.lore_name and name_key(parsed.lore_name) in excluded_names:
+            result.flagged_messages.append(f"⏭️ **{parsed.lore_name}** excluded from this scan.")
+            return "flag"
+
+    # ── Stat limit check ─────────────────────────────────────
+    over_limit = [f"{label}: {value}" for label, value in (("EP", parsed.ep), ("TP", parsed.tp), ("MP", parsed.mp))
+                  if abs(value) > MAX_STAT_PER_LOG]
+    if over_limit:
+        result.invalid_logs += 1
+        result.flagged_messages.append(
+            f"🚫 **{parsed.username}** — Rejected: {', '.join(over_limit)} exceeds "
+            f"the max of {MAX_STAT_PER_LOG} per log. Please alert an NCO."
+        )
+        return "flag"
+
+    result.valid_logs += 1
+
+    # ── Duplicate check (per player in this message) ─────────
+    status = await db.entry_status(message.id, key)
+    if status == "success" or (status and not force):
+        result.already_processed += 1
+        return "done"
+    if status:  # force: re-check a player skipped for a rank lock / training ban
+        await db.delete_entry(message.id, key)
+
+    # ── Find player in sheets (pass lore name for disambiguation) ──
+    try:
+        player = None
+        for name in name_options:
+            player = await sheets.find_player(name, parsed.lore_name, cache=cache)
+            if player is not None:
+                if name != parsed.username:
+                    logger.info("  Matched '%s' using '%s'", parsed.username, name)
+                    parsed.username = name
+                break
+    except Exception as exc:
+        logger.exception("Sheets error while looking up '%s'.", parsed.username)
+        result.errors += 1
+        result.flagged_messages.append(f"⚠️ Google Sheets error for **{parsed.username}**: {exc}")
+        return "flag"
+
+    if player is None:
+        result.players_not_found += 1
+        try:
+            close = await sheets.suggest_usernames(parsed.username, cache=cache)
+        except Exception:
+            close = []
+        hint = (" — closest on sheet: " + ", ".join(f"**{n}**" for n in close)) if close else ""
+        result.flagged_messages.append(f"❌ Player not found — Username: **{parsed.username}**{hint}")
+        result.issues.append(ScanIssue(
+            kind="not_found", username=parsed.username, lore_name=parsed.lore_name,
+            message_id=message.id, jump_url=getattr(message, "jump_url", ""), suggestions=close,
+        ))
+        return "flag"
+
+    async def skipped(status_name: str) -> str:
+        await db.record_entry(
+            message_id=message.id, channel_id=channel.id, scan_id=scan_id, player_key=key,
+            username=player.username, lore_name=parsed.lore_name, sheet_name=player.sheet_name,
+            ep=0, tp=0, mp=0, status=status_name, dm_id=dm_user.id, dm_name=str(dm_user),
+        )
+        return "done"
+
+    # ── Ranklock / training ban — recorded so the log isn't flagged again ──
+    lock = await db.is_ranklocked(player.username)
+    if lock:
+        result.flagged_messages.append(
+            f"🔒 **{parsed.username}** is rank-locked" + (f" ({lock.reason})" if lock.reason else "")
+            + " — EP/TP/MP skipped."
+        )
+        return await skipped("skipped_ranklocked")
+
+    tban = await db.is_trainingbanned(player.username)
+    if tban:
+        result.flagged_messages.append(
+            f"🚫 **{parsed.username}** is training banned" + (f" ({tban.reason})" if tban.reason else "")
+            + " — EP/TP/MP skipped."
+        )
+        return await skipped("skipped_trainingban")
+
+    # ── Lore name validation (accepts partial/first-name matches) ──
+    if parsed.lore_name and player.lore_name and not lore_matches(parsed.lore_name, player.lore_name):
+        result.lore_mismatches += 1
+        result.flagged_messages.append(
+            f"⚠️ Lore mismatch for **{parsed.username}** — "
+            f"Sheet: *{player.lore_name}* / Log: *{parsed.lore_name}*"
+        )
+        result.issues.append(ScanIssue(
+            kind="lore_mismatch", username=parsed.username, lore_name=parsed.lore_name,
+            message_id=message.id, jump_url=getattr(message, "jump_url", ""), player=player,
+        ))
+        return "flag"
+
+    if player.rank and player.rank.upper() not in config.VALID_RANKS:
+        logger.warning("Player %s has unexpected rank '%s' in sheet '%s'.",
+                       player.username, player.rank, player.sheet_name)
+    return (player, key)
+
+
 async def run_scan(
     channel: discord.TextChannel,
     dm_user: discord.Member,
@@ -147,8 +290,9 @@ async def run_scan(
             f"⚠️ Could not read sheet **{tab}**: {exc} — players on it will show as not found."
         )
 
-    # Logs that passed every check; their points are written in one batch at the end
-    pending: list[tuple[discord.Message, ParsedLog, object]] = []
+    # Players that passed every check; their points are written in one batch at the end
+    pending: list[tuple[discord.Message, ParsedLog, object, str]] = []
+    messages: dict[int, dict] = {}   # message id → {"message", "flagged", "new"}
 
     async for message in channel.history(after=cutoff, oldest_first=True, limit=None):
         result.messages_checked += 1
@@ -162,225 +306,66 @@ async def run_scan(
         if not full_text:
             continue
 
-        parsed = parse_log(full_text)
-        if parsed is None:
+        logs = parse_logs(full_text)
+        if not logs:
             continue
 
-        logger.info("Parsed log: user='%s', lore='%s', EP=%d TP=%d MP=%d (msg %s)",
-                    parsed.username, parsed.lore_name, parsed.ep, parsed.tp, parsed.mp, message.id)
-
-        name_options = _username_options(parsed.username)
-        option_keys = {name_key(n) for n in name_options}
-
-        # ── Blacklist check ──────────────────────────────────────
-        if option_keys & BLACKLISTED_USERNAMES:
-            logger.info("  BLOCKED by username blacklist: '%s'", parsed.username)
-            continue
-        if parsed.lore_name and name_key(parsed.lore_name) in BLACKLISTED_LORE_NAMES:
-            logger.info("  BLOCKED by lore blacklist: '%s'", parsed.lore_name)
+        # A ✅ from the bot means every player in this log was already handled —
+        # this holds even if the bot's database was reset by a redeploy.
+        if not force and _reacted(message, DONE):
+            result.valid_logs += len(logs)
+            result.already_processed += len(logs)
             continue
 
-        logger.info("  Passed blacklist check")
-
-        # ── Exclude check (per-scan exclusion) ─────────────────
-        if excluded_names:
-            if option_keys & excluded_names:
-                logger.info("  EXCLUDED by username: '%s'", parsed.username)
-                result.flagged_messages.append(
-                    f"⏭️ **{parsed.username}** excluded from this scan."
-                )
-                continue
-            if parsed.lore_name and name_key(parsed.lore_name) in excluded_names:
-                logger.info("  EXCLUDED by lore: '%s'", parsed.lore_name)
-                result.flagged_messages.append(
-                    f"⏭️ **{parsed.lore_name}** excluded from this scan."
-                )
-                continue
-
-        logger.info("  Passed exclude check")
-
-        # ── Stat limit check ─────────────────────────────────────
-        over_limit = []
-        if abs(parsed.ep) > MAX_STAT_PER_LOG:
-            over_limit.append(f"EP: {parsed.ep}")
-        if abs(parsed.tp) > MAX_STAT_PER_LOG:
-            over_limit.append(f"TP: {parsed.tp}")
-        if abs(parsed.mp) > MAX_STAT_PER_LOG:
-            over_limit.append(f"MP: {parsed.mp}")
-        if over_limit:
-            result.invalid_logs += 1
-            result.flagged_messages.append(
-                f"🚫 **{parsed.username}** — Rejected: {', '.join(over_limit)} exceeds "
-                f"the max of {MAX_STAT_PER_LOG} per log. Please alert an NCO."
-            )
-            logger.info("  BLOCKED by stat limit: %s", over_limit)
-            continue
-
-        logger.info("  Passed all checks — counting as valid log")
-        result.valid_logs += 1
-
-        # ── Duplicate check ──────────────────────────────────────
-        if not force and await db.is_already_processed(message.id):
-            result.already_processed += 1
-            continue
-
-        # ── Find player in sheets (pass lore name for disambiguation) ──
-        try:
-            player = None
-            for name in name_options:
-                player = await sheets.find_player(name, parsed.lore_name, cache=cache)
-                if player is not None:
-                    if name != parsed.username:
-                        logger.info("  Matched '%s' using '%s'", parsed.username, name)
-                        parsed.username = name
-                    break
-        except Exception as exc:
-            logger.exception("Sheets error while looking up '%s'.", parsed.username)
-            result.errors += 1
-            result.flagged_messages.append(
-                f"⚠️ Google Sheets error for **{parsed.username}**: {exc}"
-            )
-            continue
-
-        if player is None:
-            result.players_not_found += 1
-            hint = ""
-            try:
-                close = await sheets.suggest_usernames(parsed.username, cache=cache)
-            except Exception:
-                close = []
-            if close:
-                hint = " — closest on sheet: " + ", ".join(f"**{n}**" for n in close)
-            result.flagged_messages.append(
-                f"❌ Player not found — Username: **{parsed.username}**{hint}"
-            )
-            result.issues.append(ScanIssue(
-                kind="not_found",
-                username=parsed.username,
-                lore_name=parsed.lore_name,
-                message_id=message.id,
-                jump_url=getattr(message, "jump_url", ""),
-                suggestions=close,
-            ))
-            continue
-
-        # ── Ranklock check — skip stat updates for locked players ──
-        lock = await db.is_ranklocked(player.username)
-        if lock:
-            result.flagged_messages.append(
-                f"🔒 **{parsed.username}** is rank-locked"
-                + (f" ({lock.reason})" if lock.reason else "")
-                + " — EP/TP/MP skipped."
-            )
-            # Still record as processed so we don't flag the same message again
-            try:
-                await db.record_processed_log(
-                    message_id=message.id,
-                    channel_id=channel.id,
-                    dm_id=dm_user.id,
-                    dm_name=str(dm_user),
-                    username=parsed.username,
-                    lore_name=parsed.lore_name,
-                    ep=0, tp=0, mp=0,
-                    detachment=player.sheet_name,
-                    status="skipped_ranklocked",
-                )
-            except Exception:
-                pass
-            continue
-
-        # ── Training ban check — also skip stat updates ──
-        tban = await db.is_trainingbanned(player.username)
-        if tban:
-            result.flagged_messages.append(
-                f"🚫 **{parsed.username}** is training banned"
-                + (f" ({tban.reason})" if tban.reason else "")
-                + " — EP/TP/MP skipped."
-            )
-            try:
-                await db.record_processed_log(
-                    message_id=message.id,
-                    channel_id=channel.id,
-                    dm_id=dm_user.id,
-                    dm_name=str(dm_user),
-                    username=parsed.username,
-                    lore_name=parsed.lore_name,
-                    ep=0, tp=0, mp=0,
-                    detachment=player.sheet_name,
-                    status="skipped_trainingban",
-                )
-            except Exception:
-                pass
-            continue
-
-        # ── Lore name validation (accepts partial/first-name matches) ──
-        if parsed.lore_name and player.lore_name:
-            lore_ok = lore_matches(parsed.lore_name, player.lore_name)
-            if not lore_ok:
-                result.lore_mismatches += 1
-                result.flagged_messages.append(
-                    f"⚠️ Lore mismatch for **{parsed.username}** — "
-                    f"Sheet: *{player.lore_name}* / Log: *{parsed.lore_name}*"
-                )
-                result.issues.append(ScanIssue(
-                    kind="lore_mismatch",
-                    username=parsed.username,
-                    lore_name=parsed.lore_name,
-                    message_id=message.id,
-                    jump_url=getattr(message, "jump_url", ""),
-                    player=player,
-                ))
-                continue
-
-        # ── Validate rank (informational only) ───────────────────
-        if player.rank and player.rank.upper() not in config.VALID_RANKS:
-            logger.warning(
-                "Player %s has unexpected rank '%s' in sheet '%s'.",
-                player.username, player.rank, player.sheet_name,
-            )
-
-        pending.append((message, parsed, player))
+        state = messages.setdefault(message.id, {"message": message, "flagged": False, "new": 0})
+        for parsed in logs:
+            outcome = await _check_player(parsed, message, channel, dm_user, excluded_names, force,
+                                          cache, result, scan_id)
+            if outcome == "flag":
+                state["flagged"] = True
+            elif isinstance(outcome, tuple):
+                pending.append((message, parsed, outcome[0], outcome[1]))
 
     # ── Update Google Sheets (one read + one write per tab) ─────
     errors = await sheets.apply_stat_changes(
-        [(player, parsed.ep, parsed.tp, parsed.mp) for _, parsed, player in pending]
+        [(player, parsed.ep, parsed.tp, parsed.mp) for _, parsed, player, _ in pending]
     )
 
-    for (message, parsed, player), exc in zip(pending, errors):
+    for (message, parsed, player, key), exc in zip(pending, errors):
+        state = messages[message.id]
         if exc is not None:
             logger.error("Failed to update sheets for '%s': %s", parsed.username, exc)
             result.errors += 1
             result.flagged_messages.append(
                 f"⚠️ Sheet update failed for **{parsed.username}**: {exc}"
             )
+            state["flagged"] = True
             continue
 
-        # ── Record success (with crash protection) ───────────────
-        try:
-            await db.record_processed_log(
-                message_id=message.id,
-                channel_id=channel.id,
-                dm_id=dm_user.id,
-                dm_name=str(dm_user),
-                username=parsed.username,
-                lore_name=parsed.lore_name,
-                ep=parsed.ep,
-                tp=parsed.tp,
-                mp=parsed.mp,
-                detachment=player.sheet_name,
-            )
-        except Exception:
-            logger.warning("Message %s already recorded — skipping.", message.id)
+        recorded = await db.record_entry(
+            message_id=message.id, channel_id=channel.id, scan_id=scan_id, player_key=key,
+            username=player.username, lore_name=parsed.lore_name, sheet_name=player.sheet_name,
+            ep=parsed.ep, tp=parsed.tp, mp=parsed.mp, status="success",
+            dm_id=dm_user.id, dm_name=str(dm_user),
+        )
+        if not recorded:
+            logger.warning("Message %s / %s already recorded — skipping.", message.id, key)
             result.already_processed += 1
             continue
 
-        await db.increment_dm_score(dm_user.id, str(dm_user), logs=1)
-
+        state["new"] += 1
         result.new_processed += 1
         result.ep_added += parsed.ep
         result.tp_added += parsed.tp
         result.mp_added += parsed.mp
         players_touched.add(parsed.username.lower())
+
+    # ── DM credit (one per log message) and ✅ / ⚠️ on each log ──
+    bot_member = getattr(getattr(channel, "guild", None), "me", None)
+    for state in messages.values():
+        if state["new"] and not getattr(dm_user, "bot", False):
+            await db.increment_dm_score(dm_user.id, str(dm_user), logs=1)
+        await _mark(state["message"], FLAG if state["flagged"] else DONE, bot_member)
 
     result.players_updated = len(players_touched)
 

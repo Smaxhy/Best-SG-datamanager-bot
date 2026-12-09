@@ -54,6 +54,32 @@ def _extract_stat(match) -> int:
         return 0
     return int(match.group(1) or match.group(2))
 
+
+_LABEL_FIRST = {k: re.compile(rf"\b{k}[ \t]*:?[ \t]*([+-]?\d+)", re.IGNORECASE) for k in ("EP", "TP", "MP")}
+_NUMBER_FIRST = {k: re.compile(rf"([+-]?\d+)[ \t]*{k}\b", re.IGNORECASE) for k in ("EP", "TP", "MP")}
+
+
+def _find_stats(text: str) -> dict[str, int | None]:
+    """
+    EP/TP/MP in *text*; the first value found for each wins. Each line is read
+    in ONE direction — "EP: 2 TP: 1" (number after label) or "2 EP 1 TP"
+    (number before label) — whichever the line starts with. Mixing both on a
+    line used to read "EP: 2 TP: 1" as TP 2.
+    """
+    found: dict[str, int | None] = {"EP": None, "TP": None, "MP": None}
+    for line in text.splitlines():
+        after = {k: r.search(line) for k, r in _LABEL_FIRST.items()}
+        before = {k: r.search(line) for k, r in _NUMBER_FIRST.items()}
+        first_after = min((m.start() for m in after.values() if m), default=None)
+        first_before = min((m.start() for m in before.values() if m), default=None)
+        if first_after is None and first_before is None:
+            continue
+        use = after if first_before is None or (first_after is not None and first_after <= first_before) else before
+        for k, m in use.items():
+            if m and found[k] is None:
+                found[k] = int(m.group(1))
+    return found
+
 # Lines to skip when guessing username/lore from unlabelled format
 # _SKIP_START: skip if line STARTS with these (urls, stat labels, etc)
 _SKIP_START = re.compile(
@@ -99,11 +125,8 @@ def parse_log(content: str) -> ParsedLog | None:
     content = strip_markdown(content)
 
     # At least one stat must be present for this to be a log
-    m_ep = _RE_EP.search(content)
-    m_tp = _RE_TP.search(content)
-    m_mp = _RE_MP.search(content)
-
-    if not (m_ep or m_tp or m_mp):
+    stats = _find_stats(content)
+    if all(v is None for v in stats.values()):
         return None
 
     # ── Try Format A: labelled "Username: xxx" ───────────────────
@@ -158,9 +181,9 @@ def parse_log(content: str) -> ParsedLog | None:
     if len(username.split()) > 4:
         return None
 
-    ep = _extract_stat(m_ep)
-    tp = _extract_stat(m_tp)
-    mp = _extract_stat(m_mp)
+    ep = stats["EP"] or 0
+    tp = stats["TP"] or 0
+    mp = stats["MP"] or 0
 
     return ParsedLog(
         username=username,
@@ -169,3 +192,49 @@ def parse_log(content: str) -> ParsedLog | None:
         tp=tp,
         mp=mp,
     )
+
+
+def parse_logs(content: str) -> list[ParsedLog]:
+    """
+    Every player in a message. A log can list several players, each starting
+    with their own "Username:" line:
+
+        Username: Smaxhy        ← player 1
+        Lore name: Jessica Cruz
+        EP: 2
+        Username: Foxy          ← player 2
+        EP: 1  TP: 1
+
+    Stats written before the first "Username:" line apply to every player who
+    has none of their own (a shared "EP: 2 / TP: 1" header for an event).
+    A message with one (or no) "Username:" line is read exactly as parse_log.
+    """
+    if not content or len(content) < 5:
+        return []
+    text = strip_markdown(content)
+    starts = [m.start() for m in _RE_USERNAME.finditer(text)]
+    if len(starts) <= 1:
+        single = parse_log(content)
+        return [single] if single else []
+
+    header = text[: starts[0]]
+    shared = _find_stats(header)
+    logs: list[ParsedLog] = []
+    for i, start in enumerate(starts):
+        block = text[start: starts[i + 1] if i + 1 < len(starts) else len(text)]
+        own = _find_stats(block)
+        stats = own if any(v is not None for v in own.values()) else shared
+        if all(v is None for v in stats.values()):
+            continue  # no points for this player anywhere
+        username = clean_name(_RE_USERNAME.search(block).group(1))
+        if not username or len(username.split()) > 4:
+            continue
+        m_lore = _RE_LORE.search(block)
+        logs.append(ParsedLog(
+            username=username,
+            lore_name=(clean_name(m_lore.group(1)) or None) if m_lore else None,
+            ep=stats["EP"] or 0,
+            tp=stats["TP"] or 0,
+            mp=stats["MP"] or 0,
+        ))
+    return logs

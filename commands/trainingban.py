@@ -40,6 +40,36 @@ def _has_permission(interaction: discord.Interaction) -> bool:
     return STAFF_ROLE_ID in role_ids or NCO_ROLE_ID in role_ids
 
 
+def roblox_name(member) -> str:
+    """The username after "|" in "Lore Name | Username" — what the sheet and scans use."""
+    nick = getattr(member, "display_name", "") or ""
+    return (nick.rsplit("|", 1)[1] if "|" in nick else nick).strip() or str(member)
+
+
+async def expire_training_bans(bot: discord.Client) -> int:
+    """
+    Lift bans whose time is up: give the training channel back and post a
+    notice. Run every few minutes by the bot. Returns how many expired.
+    """
+    expired = await db.pop_expired_trainingbans()
+    channel = bot.get_channel(TRAINING_CHANNEL_ID)
+    log_channel = bot.get_channel(TRAINING_BAN_LOG_CHANNEL_ID)
+    for ban in expired:
+        if channel and ban.discord_id:
+            try:
+                target = channel.guild.get_member(ban.discord_id) or discord.Object(id=ban.discord_id)
+                await channel.set_permissions(target, overwrite=None, reason="Training ban expired")
+            except discord.HTTPException:
+                logger.exception("Couldn't restore training access for %s", ban.username)
+        if log_channel:
+            try:
+                await log_channel.send(f"⌛ **{ban.username}**'s training ban has expired — access restored.",
+                                       allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+    return len(expired)
+
+
 def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
     # ── /trainingban ────────────────────────────────────────────────
@@ -81,7 +111,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         await interaction.response.defer(ephemeral=False)
 
         hours = duration.value if duration.value > 0 else None
-        username = member.display_name
+        username = roblox_name(member)
 
         # Store in database
         was_banned = await db.trainingban_player(
@@ -173,8 +203,8 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
         await interaction.response.defer(ephemeral=False)
 
-        username = member.display_name
-        was_unbanned = await db.trainingunban_player(username)
+        username = roblox_name(member)
+        was_unbanned = await db.trainingunban_player(username, discord_id=member.id)
 
         if not was_unbanned:
             await interaction.followup.send(f"⚠️ **{username}** is not training banned.")

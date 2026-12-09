@@ -372,22 +372,32 @@ async def test_transfer_full_section_raises_before_writing(monkeypatch):
     install_sheets(monkeypatch, rook, bastion)
     player = await sheets.find_player("Mover")
     with pytest.raises(RuntimeError, match="No empty row"):
-        await sheets.transfer_player(player, "[D] BASTION", "Alpha")
+        await sheets.transfer_player(player, "[D] BASTION", "Alpha", "PVT")
     assert rook.cell(2, 15) == "Mover"
 
 
 # ── Deathlog / examcheck / add player ────────────────────────────────
 
-async def test_find_and_remove_all_player_rows(monkeypatch):
+async def test_deathlog_lookup_is_exact_and_closes_the_gap(monkeypatch):
     rook = rook_sheet(charlie=[["PVT", "Ghost", "Gus Host", "1", "1", "1"], ["PVT", "Keep", "", "0", "0", "0"]])
     anc = ancillary_sheet([["RCT", "Other", "gus", "0", "0", "0", "", ""]])
     install_sheets(monkeypatch, rook, anc)
-    found = await sheets.find_all_player_rows("Gus")
-    assert sorted(p.username for p in found) == ["Ghost", "Other"]
-    assert await sheets.remove_player_rows(found) == 2
-    assert rook.cell(2, 6) == "" and rook.cell(2, 8) == ""
-    assert rook.cell(3, 6) == "Keep"
-    assert anc.cell(2, 2) == ""
+    # "Gus" is Other's full lore name, only the FIRST name of Ghost's → only Other
+    assert [p.username for p in await sheets.find_all_player_rows("Gus")] == ["Other"]
+    # exact username
+    found = await sheets.find_all_player_rows("ghost")
+    assert [p.username for p in found] == ["Ghost"]
+    assert await sheets.remove_player_rows(found) == 1
+    # Ghost's row is gone and Keep moved up into it with their whole line
+    assert (rook.cell(2, 6), rook.cell(3, 6)) == ("Keep", "")
+    assert anc.cell(2, 2) == "Other"
+
+
+async def test_deathlog_shared_lore_name_matches_nobody(monkeypatch):
+    install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "A", "Sam Cole", "0", "0", "0"],
+                                                    ["PVT", "B", "Sam Cole", "0", "0", "0"]]))
+    assert await sheets.find_all_player_rows("Sam Cole") == []
+    assert await sheets.lore_name_owners("Sam Cole") == ["A", "B"]
 
 
 async def test_set_exam_checkmark_only_in_ancillary(monkeypatch):

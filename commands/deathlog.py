@@ -43,37 +43,71 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
         await interaction.response.defer()
 
-        # Find the player everywhere
+        # Exact username, or a full lore name that belongs to one player only
         rows = await sheets.find_all_player_rows(username)
 
         if not rows:
-            await interaction.followup.send(f"❌ Player **{username}** not found in any sheet.")
+            owners = await sheets.lore_name_owners(username)
+            if len(owners) > 1:
+                await interaction.followup.send(
+                    f"⚠️ **{username}** is the lore name of several players ({', '.join(owners)}). "
+                    "Run `/deathlog` with their exact username."
+                )
+            else:
+                await interaction.followup.send(f"❌ Player **{username}** not found in any sheet.")
             return
 
-        # Build a preview of what we're about to remove
-        locations = []
-        for p in rows:
-            locations.append(
-                f"• **{p.username}** ({p.lore_name}) — {p.sheet_name} row {p.row_index} "
-                f"[{p.rank}] EP:{p.ep} TP:{p.tp} MP:{p.mp}"
-            )
+        locations = [
+            f"• **{p.username}** ({p.lore_name}) — {p.sheet_name} row {p.row_index} "
+            f"[{p.rank}] EP:{p.ep} TP:{p.tp} MP:{p.mp}"
+            for p in rows
+        ]
+        view = ConfirmDeathlog(interaction.user.id, username, rows)
+        await interaction.followup.send(
+            f"💀 About to remove **{rows[0].username}** from **{len(rows)}** place(s):\n"
+            + "\n".join(locations)
+            + "\n\nPress **Remove** to confirm.",
+            view=view,
+        )
 
-        # Remove them
+
+class ConfirmDeathlog(discord.ui.View):
+    def __init__(self, invoker_id: int, typed: str, rows):
+        super().__init__(timeout=5 * 60)
+        self.invoker_id, self.typed, self.rows = invoker_id, typed, rows
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.invoker_id:
+            await interaction.response.send_message(
+                "❌ Only the person who ran `/deathlog` can confirm it.", ephemeral=True)
+            return False
+        return True
+
+    def _done(self):
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+
+    @discord.ui.button(label="Remove", style=discord.ButtonStyle.danger)
+    async def remove_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self._done()
+        await interaction.response.edit_message(view=self)
+        rows = self.rows
+
         removed = await sheets.remove_player_rows(rows)
 
-        # Log to database
-        sheets_hit = ", ".join(set(p.sheet_name for p in rows))
+        sheets_hit = ", ".join(sorted({p.sheet_name for p in rows}))
         await db.log_command(
             interaction.user.id, str(interaction.user), "deathlog",
-            details=f"{username} removed from {removed} location(s): {sheets_hit}",
-            channel_name=interaction.channel.name,
+            details=f"{rows[0].username} removed from {removed} location(s): {sheets_hit}",
+            channel_name=getattr(interaction.channel, "name", None),
         )
 
         embed = discord.Embed(
             title="💀 Player Removed (Deathlog)",
             description=(
-                f"**{username}** has been wiped from **{removed}** location(s).\n\n"
-                + "\n".join(locations)
+                f"**{rows[0].username}** has been wiped from **{removed}** location(s).\n\n"
+                + "\n".join(f"• {p.sheet_name}" for p in rows)
             ),
             colour=discord.Colour.dark_red(),
         )
@@ -81,3 +115,11 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         await interaction.followup.send(embed=embed)
         # Off the sheet → their rank/unit/squad roles go too
         await role_service.report(interaction, sorted({p.username for p in rows}), f"/deathlog by {interaction.user}")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.grey)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self._done()
+        await interaction.response.edit_message(
+            content=(interaction.message.content if interaction.message else "") + "\n\n✋ Cancelled — nobody removed.",
+            view=self,
+        )

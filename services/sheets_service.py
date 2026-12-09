@@ -1023,6 +1023,31 @@ RANK_REQUIREMENTS = {
 }
 
 
+def rank_step_problem(current_rank: str, new_rank: str, username: str) -> str | None:
+    """
+    /promote only goes up exactly one rank (RCT → PVT → PFC → LCPL). Returns
+    why a promotion isn't a single step up, or None if it is. /fieldpromo
+    skips this check.
+    """
+    cur = (current_rank or "").strip().upper() or "RCT"
+    new = new_rank.strip().upper()
+    if new == cur:
+        return f"ℹ️ **{username}** is already **{new}** — nothing to promote."
+    if cur not in RANK_ORDER:
+        return (f"❌ **{username}**'s rank on the sheet is **{cur}**, which /promote doesn't handle. "
+                f"Use `/fieldpromo` if this is intended.")
+    if new not in RANK_ORDER:
+        return f"❌ **{new}** isn't a rank /promote handles."
+    step = RANK_ORDER[cur] - RANK_ORDER[new]
+    if step == 1:
+        return None
+    nxt = next((r for r, i in RANK_ORDER.items() if i == RANK_ORDER[cur] - 1), None)
+    if step < 0:
+        return f"❌ **{cur}** → **{new}** is a demotion. Use `/fieldpromo` to change rank down."
+    return (f"❌ /promote goes up one rank at a time: **{username}** is **{cur}**, next is **{nxt}**. "
+            f"Use `/fieldpromo` to skip ranks.")
+
+
 def check_promotion_requirements(player: PlayerRow, new_rank: str) -> tuple[bool, str]:
     """
     Check if a player meets the requirements for promotion.
@@ -1088,7 +1113,9 @@ async def promote_rank(player: PlayerRow, new_rank: str, force: bool = False) ->
     """
     new_rank_upper = new_rank.strip().upper()
 
-    # Quick check before taking the lock (re-checked against fresh values below)
+    # Quick checks before taking the lock (re-checked against fresh values below)
+    if not force and (problem := rank_step_problem(player.rank, new_rank_upper, player.username)):
+        raise ValueError(problem)
     eligible, req_msg = check_promotion_requirements(player, new_rank_upper)
     if not eligible and not force:
         raise ValueError(req_msg)
@@ -1107,6 +1134,8 @@ async def promote_rank(player: PlayerRow, new_rank: str, force: bool = False) ->
 
         # Use the points in the sheet right now, not from when the player was looked up
         current = _build_player(all_values[player_row_idx], headers, ws.title, player_row_idx)
+        if not force and (problem := rank_step_problem(current.rank, new_rank_upper, player.username)):
+            raise ValueError(problem)
         eligible, req_msg = check_promotion_requirements(current, new_rank_upper)
         if not eligible and not force:
             raise ValueError(req_msg)
@@ -1448,6 +1477,20 @@ async def _transfer_player_locked(
     to_rook_bastion = _is_rook_or_bastion(dest_sheet)
     lateral = _is_rook_or_bastion(player.sheet_name) and to_rook_bastion
 
+    # Rank rules (skipped by /fieldpromo): out of Ancillary you either stay RCT
+    # or go up exactly one rank; a Rook ↔ Bastion transfer keeps the rank.
+    if not force:
+        wanted = new_rank.strip().upper()
+        current_rank = (player.rank or "").strip().upper() or "RCT"
+        if from_ancillary and to_rook_bastion and wanted != current_rank:
+            if problem := rank_step_problem(current_rank, wanted, player.username):
+                raise ValueError(problem)
+        elif lateral and wanted != current_rank:
+            raise ValueError(
+                f"❌ A Rook ↔ Bastion transfer keeps **{player.username}**'s rank (**{current_rank}**). "
+                f"Transfer them as {current_rank}, then `/promote` separately."
+            )
+
     # Determine point handling
     if from_ancillary and to_rook_bastion:
         mode = "promotion"
@@ -1611,33 +1654,43 @@ async def find_all_player_rows(username: str, cache: SheetCache | None = None) -
                     if lore_col is not None and lore_col < len(row):
                         cell_lore = name_key(row[lore_col])
 
-                    # Match by username, full lore name, or first name
-                    matched = False
-                    if cell_user == target:
-                        matched = True
-                    elif cell_lore and cell_lore == target:
-                        matched = True
-                    elif cell_lore:
-                        parts = cell_lore.split()
-                        if parts and parts[0] == target:
-                            matched = True
-
-                    if matched and cell_user:
+                    # Exact username, or exact FULL lore name — never a first name
+                    # ("/deathlog Jessica" used to wipe every Jessica on every tab)
+                    if cell_user and (cell_user == target or (cell_lore and cell_lore == target)):
                         found.append(_build_player(row, headers, ws.title, row_idx))
 
         except Exception:
             logger.exception("Error searching sheet '%s' for deathlog.", sheet_name)
 
+    # Username matches win. A lore-name match only counts if it's one person.
+    by_user = [p for p in found if name_key(p.username) == target]
+    if by_user:
+        return by_user
+    if len({name_key(p.username) for p in found}) > 1:
+        return []
     return found
 
 
+async def lore_name_owners(lore_name: str) -> list[str]:
+    """Usernames whose full lore name is *lore_name* (to explain an ambiguous /deathlog)."""
+    return sorted({p.username for p in await find_players_by_lore(lore_name)})
+
+
 async def remove_player_rows(players: list[PlayerRow]) -> int:
-    """Clear all given player rows from their sheets. Returns count removed."""
+    """
+    Clear the given player rows, then close the gaps they leave on Ancillary,
+    Rook and Bastion (whole lines move up). Returns how many rows were cleared.
+    """
     removed = 0
+    tidy: set[tuple] = set()
     for player in players:
         try:
             async with _write_lock:
+                ws = await _get_worksheet_safe(player.sheet_name)
+                found = _locate_player(await ws.get_all_values(), player) if ws is not None else None
                 cleared = await _clear_player_row(player)
+                if cleared and found is not None:
+                    tidy.add((player.sheet_name, found[1]["header_row"], found[1]["username_col"]))
             if not cleared:
                 continue
             removed += 1
@@ -1645,6 +1698,15 @@ async def remove_player_rows(players: list[PlayerRow]) -> int:
                         player.username, player.sheet_name, player.row_index)
         except Exception:
             logger.exception("Failed to remove %s from %s", player.username, player.sheet_name)
+
+    for sheet_name, header_row, ucol in sorted(tidy):
+        try:
+            async with _write_lock:
+                ws = await _get_worksheet_safe(sheet_name)
+                if ws is not None:
+                    await _sort_table_at(ws, header_row, ucol)
+        except Exception:
+            logger.exception("Couldn't close the gap in %s after removing a player.", sheet_name)
     return removed
 
 
