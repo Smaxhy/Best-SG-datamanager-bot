@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -154,6 +154,30 @@ async def delete_entries_for_scan(scan_id: int) -> None:
     async with async_session() as session:
         await session.execute(delete(LogEntry).where(LogEntry.scan_id == scan_id))
         await session.commit()
+
+
+async def credits_since(since: datetime, username: str | None = None) -> list[dict]:
+    """
+    Every credited log since *since* (newest first), optionally for one player:
+    [{"username", "when", "ep", "tp", "mp", "dm", "channel_id", "message_id"}].
+    """
+    out: list[dict] = []
+    async with async_session() as session:
+        stmt = select(LogEntry).where(LogEntry.created_at >= since, LogEntry.status == "success")
+        if username:
+            stmt = stmt.where(func.lower(LogEntry.username) == username.lower())
+        for e in (await session.execute(stmt)).scalars().all():
+            out.append({"username": e.username, "when": e.created_at, "ep": e.ep, "tp": e.tp, "mp": e.mp,
+                        "dm": e.dm_name, "channel_id": e.channel_id, "message_id": e.message_id})
+        stmt = select(ProcessedLog).where(ProcessedLog.processed_at >= since, ProcessedLog.status == "success")
+        if username:
+            stmt = stmt.where(func.lower(ProcessedLog.username) == username.lower())
+        for p in (await session.execute(stmt)).scalars().all():
+            out.append({"username": p.username, "when": p.processed_at, "ep": p.ep_change, "tp": p.tp_change,
+                        "mp": p.mp_change, "dm": p.data_manager_name, "channel_id": p.discord_channel_id,
+                        "message_id": p.discord_message_id})
+    out.sort(key=lambda c: c["when"].replace(tzinfo=None), reverse=True)
+    return out
 
 
 async def last_credit_by_player(since: datetime) -> dict[str, datetime]:

@@ -180,6 +180,7 @@ async def _scan(
     embed.add_field(name="Players updated", value=str(result.players_updated), inline=True)
     embed.add_field(name="Players not found", value=str(result.players_not_found), inline=True)
     embed.add_field(name="Invalid logs", value=str(result.invalid_logs), inline=True)
+    embed.add_field(name="Couldn't read", value=str(result.unreadable), inline=True)
     embed.add_field(name="Lore mismatches", value=str(result.lore_mismatches), inline=True)
     embed.add_field(name="Errors", value=str(result.errors), inline=True)
     embed.add_field(name="EP added", value=f"+{result.ep_added}", inline=True)

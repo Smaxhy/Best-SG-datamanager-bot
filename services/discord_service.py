@@ -118,6 +118,13 @@ def _extract_text(message: discord.Message) -> str:
 
 DONE, FLAG = "✅", "⚠️"
 
+# Words that mean a message is meant to be a log, even if it can't be parsed
+_LOG_WORDS = re.compile(r"\b(ep|tp|mp|username|user\s*name|lore\s*name|ign)\b|\d+\s*(ep|tp|mp)\b", re.IGNORECASE)
+
+
+def _looks_like_log(text: str) -> bool:
+    return bool(_LOG_WORDS.search(text or ""))
+
 
 def _reacted(message, emoji: str) -> bool:
     """Has the bot itself put *emoji* on this message?"""
@@ -259,6 +266,48 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     return (player, key)
 
 
+LOG_ALERT_KEY = "log_alert"
+DEFAULT_LOG_ALERT = {"max": 5, "hours": 24}
+_alerted: dict[str, int] = {}   # player → how many logs they had when we last warned
+
+
+async def log_alert_settings() -> dict:
+    import json
+    try:
+        return {**DEFAULT_LOG_ALERT, **json.loads(await db.get_setting(LOG_ALERT_KEY, "{}") or "{}")}
+    except ValueError:
+        return dict(DEFAULT_LOG_ALERT)
+
+
+async def check_log_alerts(usernames: list[str]) -> list[str]:
+    """
+    Post 🚨 to the audit channel for players with more than the allowed number
+    of logs counted in the window (default: more than 5 in 24 hours). A player
+    is only warned again if their count goes up further.
+    """
+    cfg = await log_alert_settings()
+    if not cfg.get("max"):
+        return []
+    since = datetime.now(timezone.utc) - timedelta(hours=cfg["hours"])
+    posted = []
+    for name in usernames:
+        credits = await db.credits_since(since, name)
+        count = len(credits)
+        if count <= cfg["max"] or count <= _alerted.get(name.lower(), 0):
+            continue
+        _alerted[name.lower()] = count
+        ep = sum(c["ep"] for c in credits)
+        tp = sum(c["tp"] for c in credits)
+        mp = sum(c["mp"] for c in credits)
+        dms = sorted({c["dm"] for c in credits})
+        text = (f"🚨 **{name}** has had **{count} logs** counted in the last {cfg['hours']}h "
+                f"(limit {cfg['max']}) — EP +{ep:g}, TP +{tp:g}, MP +{mp:g} · scanned by {', '.join(dms)} · "
+                f"check `/logcount username:{name}`")
+        await db.audit(text)
+        posted.append(text)
+    return posted
+
+
 async def run_scan(
     channel: discord.TextChannel,
     dm_user: discord.Member,
@@ -308,6 +357,14 @@ async def run_scan(
 
         logs = parse_logs(full_text)
         if not logs:
+            # Looks like a log but couldn't be read → say so instead of skipping it silently
+            if _looks_like_log(full_text) and not _reacted(message, DONE):
+                preview = " ".join(full_text.split())[:80]
+                line = f"❓ Couldn't read this log: “{preview}”"
+                result.unreadable += 1
+                result.flagged_messages.append(line)
+                messages[message.id] = {"message": message, "flagged": True, "held": False, "new": 0,
+                                        "lines": [line]}
             continue
 
         # A ✅ from the bot means every player in this log was already handled —
@@ -361,6 +418,7 @@ async def run_scan(
             continue
 
         state["new"] += 1
+        result.credited_players.append(player.username)
         result.credited.append(f"**{player.username}** " + " ".join(
             f"+{v:g} {k}" for k, v in (("EP", parsed.ep), ("TP", parsed.tp), ("MP", parsed.mp)) if v) or "+0")
         result.new_processed += 1
@@ -383,6 +441,12 @@ async def run_scan(
             result.deletable.append(state["message"])
 
     result.players_updated = len(players_touched)
+
+    # 🚨 Anyone credited now who has had too many logs counted recently?
+    try:
+        await check_log_alerts(sorted(set(result.credited_players)))
+    except Exception:
+        logger.exception("Log alert check failed.")
 
     # Finalise scan audit (automatic scans by the bot don't go on the DM leaderboard)
     if not getattr(dm_user, "bot", False):

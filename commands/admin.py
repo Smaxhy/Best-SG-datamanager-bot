@@ -4,6 +4,8 @@
                               (every 10 min … 24 h); results go to report_channel or the audit channel
 /autoscan remove channel
 /autoscan list
+/logalert max hours           — warn in the audit channel when a player gets more than `max` logs
+                                counted within `hours` (default 5 in 24h; max 0 = off)
 
 With delete_counted (on by default) logs that were fully counted (✅) are
 deleted after each auto-scan. Logs that went wrong (⚠️) or had someone skipped
@@ -85,7 +87,7 @@ async def delete_counted(channel, messages) -> int:
     for i in range(0, len(messages), 100):
         batch = messages[i:i + 100]
         try:
-            if len(batch) > 1 and hasattr(channel, "delete_messages"):
+            if hasattr(channel, "delete_messages"):  # handles a single message too
                 await channel.delete_messages(batch)
                 deleted += len(batch)
                 continue
@@ -255,3 +257,18 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         await interaction.response.send_message("🤖 **Auto-scans**\n" + "\n".join(lines), ephemeral=True)
 
     tree.add_command(group)
+
+    @tree.command(name="logalert", description="Warn in the audit channel when a player gets too many logs counted")
+    @app_commands.describe(max="More than this many logs… (0 turns alerts off)", hours="…within this many hours")
+    async def logalert_command(interaction: discord.Interaction, max: app_commands.Range[int, 0, 100],
+                               hours: app_commands.Range[int, 1, 168] = 24):
+        if not _staff(interaction):
+            await interaction.response.send_message("❌ Only Staff or NCOs can change this.", ephemeral=True)
+            return
+        from services.discord_service import LOG_ALERT_KEY
+        await db.set_setting(LOG_ALERT_KEY, json.dumps({"max": max, "hours": hours}))
+        await interaction.response.send_message(
+            f"🚨 Alerts {'off' if not max else f'when a player gets more than **{max}** logs counted within **{hours}h**'}.",
+            ephemeral=True)
+        await db.log_command(interaction.user.id, str(interaction.user), "logalert",
+                             details=f"max {max} per {hours}h", channel_name=getattr(interaction.channel, "name", ""))
