@@ -226,11 +226,14 @@ async def sync_players(guild, usernames: list[str], reason: str) -> list[str]:
 
 
 async def report(interaction, usernames: list[str], reason: str) -> None:
-    """Sync roles after a command and post what changed (never raises)."""
+    """
+    Sync roles after a command, quietly: nothing is posted in Discord (the
+    command's own reply stays as it was). What changed, and anything that
+    couldn't be done, goes to the bot's log; /syncroles shows it on demand.
+    Never raises.
+    """
     try:
-        lines = await sync_players(interaction.guild, usernames, reason)
-        if lines:
-            await interaction.followup.send("\n".join(lines)[:1900],
-                                            allowed_mentions=discord.AllowedMentions.none())
+        for line in await sync_players(interaction.guild, usernames, reason):
+            logger.info("Role sync (%s): %s", reason, line)
     except Exception:
         logger.exception("Role sync after command failed.")
