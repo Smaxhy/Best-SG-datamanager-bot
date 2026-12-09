@@ -5,6 +5,10 @@
 /autoscan remove channel
 /autoscan list
 
+With delete_counted (on by default) logs that were fully counted (✅) are
+deleted after each auto-scan. Logs that went wrong (⚠️) or had someone skipped
+for a rank lock / training ban are kept.
+
 Staff/NCO only. An auto-scan only posts when logs were newly counted or newly
 flagged, so a frequent scan doesn't repeat itself. Logs counted by an automatic
 scan don't add to anyone's DM leaderboard score.
@@ -20,7 +24,7 @@ import discord
 from discord import app_commands
 
 import config
-from commands.scan import _scans_running
+from commands.scan import _scans_running, chunk_lines
 from services import database_service as db
 from services.discord_service import run_scan
 
@@ -75,17 +79,52 @@ def interval_label(minutes: int) -> str:
     return f"{minutes // 60}h"
 
 
-def summary(channel_name: str, result) -> str | None:
-    """What an auto-scan posts — only news: new credits and newly flagged logs. None = nothing new."""
-    parts = []
-    if result.new_processed:
-        parts.append(f"{result.new_processed} log(s) credited "
-                     f"(EP +{result.ep_added:g}, TP +{result.tp_added:g}, MP +{result.mp_added:g})")
+async def delete_counted(channel, messages) -> int:
+    """Delete fully counted logs. Bulk delete first, one by one if that fails. Returns how many went."""
+    deleted = 0
+    for i in range(0, len(messages), 100):
+        batch = messages[i:i + 100]
+        try:
+            if len(batch) > 1 and hasattr(channel, "delete_messages"):
+                await channel.delete_messages(batch)
+                deleted += len(batch)
+                continue
+        except discord.HTTPException:
+            logger.warning("Bulk delete failed in #%s; deleting one by one.", getattr(channel, "name", "?"))
+        for message in batch:
+            try:
+                await message.delete()
+                deleted += 1
+            except discord.NotFound:
+                deleted += 1  # already gone
+            except discord.HTTPException:
+                logger.warning("Couldn't delete log %s (missing Manage Messages?).", getattr(message, "id", "?"))
+    return deleted
+
+
+def report_lines(channel_name: str, result, deleted: int = 0) -> list[str]:
+    """
+    Everything an auto-scan did, for the audit channel: who was credited and
+    with what, which logs need a look and why, and how many were deleted.
+    Empty when the run changed nothing (so a 10-minute scan isn't noisy).
+    """
+    lines = []
+    if result.credited:
+        lines.append(f"✅ **Credited ({len(result.credited)})** — EP +{result.ep_added:g}, "
+                     f"TP +{result.tp_added:g}, MP +{result.mp_added:g}")
+        lines += [f"• {c}" for c in result.credited]
     if result.new_flags:
-        parts.append(f"⚠️ {result.new_flags} new log(s) need a look — use `/fix` on #{channel_name}")
-    if not parts:
-        return None
-    return f"🤖 Auto-scan **#{channel_name}**: " + " · ".join(parts)
+        lines.append(f"⚠️ **Needs a look ({result.new_flags} log(s))** — use `/fix` on #{channel_name}")
+        lines += [f"• {line}" for line in result.new_flag_lines]
+    if deleted:
+        lines.append(f"🗑️ **Deleted {deleted} counted log(s)**")
+    return lines
+
+
+def summary(channel_name: str, result, deleted: int = 0) -> str | None:
+    """The report as one string, or None if there's nothing to say."""
+    lines = report_lines(channel_name, result, deleted)
+    return "\n".join([f"🤖 Auto-scan **#{channel_name}**"] + lines) if lines else None
 
 
 async def run_due_autoscans(bot: discord.Client, now: datetime | None = None) -> int:
@@ -104,13 +143,18 @@ async def run_due_autoscans(bot: discord.Client, now: datetime | None = None) ->
         _scans_running.add(int(cid))
         try:
             result = await run_scan(channel, bot.user)
-            text = summary(channel.name, result)
-            if text:
+            deleted = await delete_counted(channel, result.deletable) if cfg.get("delete") else 0
+            lines = report_lines(channel.name, result, deleted)
+            if lines:
+                # Everything goes to the audit channel; the report channel (if set) gets a copy
+                chunks = chunk_lines(f"🤖 Auto-scan **#{channel.name}**", lines, limit=1900)
+                for chunk in chunks:
+                    await db.audit(chunk)
                 report = bot.get_channel(int(cfg["report"])) if cfg.get("report") else None
-                if report is not None:
-                    await report.send(text, allowed_mentions=discord.AllowedMentions.none())
-                else:
-                    await db.audit(text)
+                audit_id = int(await db.get_setting(AUDIT_KEY, "0") or 0)
+                if report is not None and getattr(report, "id", None) != audit_id:
+                    for chunk in chunks:
+                        await report.send(chunk, allowed_mentions=discord.AllowedMentions.none())
             ran += 1
         except Exception:
             logger.exception("Auto-scan of %s failed.", cid)
@@ -144,31 +188,35 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
     @app_commands.describe(
         channel="Log channel to scan",
         every="How often to scan it",
-        report_channel="(Optional) Where to post results — defaults to the audit channel",
+        report_channel="(Optional) Also post results here — they always go to the audit channel",
+        delete_counted="Delete logs once they're fully counted (✅); logs that went wrong are kept",
     )
     @app_commands.choices(every=[app_commands.Choice(name=label, value=mins) for label, mins in INTERVALS])
     async def autoscan_add(interaction: discord.Interaction, channel: discord.TextChannel,
                            every: app_commands.Choice[int],
-                           report_channel: discord.TextChannel | None = None):
+                           report_channel: discord.TextChannel | None = None,
+                           delete_counted: bool = True):
         if not _staff(interaction):
             await interaction.response.send_message("❌ Only Staff or NCOs can change this.", ephemeral=True)
             return
         data = await load_autoscans()
-        entry = {"minutes": every.value, "last": data.get(str(channel.id), {}).get("last")}
+        entry = {"minutes": every.value, "last": data.get(str(channel.id), {}).get("last"), "delete": delete_counted}
         if report_channel:
             entry["report"] = str(report_channel.id)
         data[str(channel.id)] = entry
         await save_autoscans(data)
         audit_on = bool(int(await db.get_setting(AUDIT_KEY, "0") or 0))
-        where = report_channel.mention if report_channel else ("the audit channel" if audit_on else None)
         await interaction.response.send_message(
             f"🤖 {channel.mention} will be scanned every **{every.name}**."
-            + (f" Results go to {where}." if where else
-               "\n⚠️ No report channel or audit channel set — add `report_channel`, or use `/setaudit`, "
-               "so you can see what it does."),
+            + (" Counted logs (✅) will be deleted; logs that went wrong are kept." if delete_counted else "")
+            + (" Everything it does is logged in the audit channel" if audit_on else "")
+            + (f" and {report_channel.mention}." if report_channel and audit_on else
+               f" Results go to {report_channel.mention}." if report_channel else "." if audit_on else "")
+            + ("" if audit_on else "\n⚠️ No audit channel set — use `/setaudit` so everything it does is logged."),
             ephemeral=True)
         await db.log_command(interaction.user.id, str(interaction.user), "autoscan",
                              details=f"add #{channel.name} every {every.name}"
+                                     + (" (deletes counted logs)" if delete_counted else "")
                                      + (f" → #{report_channel.name}" if report_channel else ""),
                              channel_name=getattr(interaction.channel, "name", ""))
 
@@ -201,8 +249,9 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         lines = []
         for cid, cfg in data.items():
             last = f"<t:{int(datetime.fromisoformat(cfg['last']).timestamp())}:R>" if cfg.get("last") else "not yet"
-            where = f"<#{cfg['report']}>" if cfg.get("report") else "audit channel"
-            lines.append(f"• <#{cid}> every **{interval_label(interval_minutes(cfg))}** → {where} — last run {last}")
+            where = "audit channel" + (f" + <#{cfg['report']}>" if cfg.get("report") else "")
+            lines.append(f"• <#{cid}> every **{interval_label(interval_minutes(cfg))}** → {where}"
+                         + (" · 🗑️ deletes counted logs" if cfg.get("delete") else "") + f" — last run {last}")
         await interaction.response.send_message("🤖 **Auto-scans**\n" + "\n".join(lines), ephemeral=True)
 
     tree.add_command(group)
