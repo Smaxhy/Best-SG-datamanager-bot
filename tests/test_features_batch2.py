@@ -202,7 +202,8 @@ async def test_autoscan_runs_when_due_and_reports_to_audit(monkeypatch):
     now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
     assert await admin.run_due_autoscans(bot, now) == 1
     assert rook.cell(2, 8) == "3"
-    assert posted == ["🤖 Auto-scan **#rook-logs**\n✅ **Credited (1)** — EP +2, TP +0, MP +0\n• **Bob** +2 EP"]
+    assert posted == ["🤖 Auto-scan **#rook-logs**\n✅ **1 log(s) credited** to **1 player(s)** · EP +2 · TP +0 · MP +0"
+                      "\n\n**✅ Credited**\n• **Bob** — 1 log · +2 EP"]
     # the bot doesn't get DM leaderboard credit
     assert await db.get_dm_current_week(1) is None
 
@@ -265,8 +266,8 @@ async def test_autoscan_every_20_minutes_posts_to_its_report_channel_and_never_r
     t0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
     assert await admin.run_due_autoscans(bot, t0) == 1
     assert len(posted) == 1
-    assert "• **Bob** +2 EP" in posted[0] and "⚠️ **Needs a look (1 log(s))**" in posted[0]
-    assert "Player not found — Username: **Ghost**" in posted[0]
+    assert "• **Bob** — 1 log · +2 EP" in posted[0] and "⚠️ 1 need a look" in posted[0]
+    assert "**❌ Not on the sheet (1)**\n• **Ghost**" in posted[0]
 
     assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=10)) == 0    # not due
     assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=20)) == 1    # due again…
@@ -338,7 +339,7 @@ async def test_counted_logs_are_deleted_and_problem_logs_kept(monkeypatch):
     assert sorted(channel.deleted) == [1, 4]                  # counted ones gone
     assert [m.id for m in channel._messages] == [2, 3]        # went wrong / held back: kept
     text = audit[0]
-    assert "• **Bob** +2 EP" in text and "Ghost" in text and "🗑️ **Deleted 2 counted log(s)**" in text
+    assert "• **Bob** — 1 log · +2 EP" in text and "• **Ghost**" in text and "🗑️ **Deleted 2 counted log(s)**" in text
     assert report == audit                                    # report channel gets the same
 
 

@@ -122,6 +122,13 @@ DONE, FLAG = "✅", "⚠️"
 _LOG_WORDS = re.compile(r"\b(ep|tp|mp|username|user\s*name|lore\s*name|ign)\b|\d+\s*(ep|tp|mp)\b", re.IGNORECASE)
 
 
+def _flag(result, message, kind: str, text: str) -> None:
+    """Record a problem: as a line (flagged_messages) and grouped by kind for the report."""
+    result.flagged_messages.append(text)
+    result.flags.append({"kind": kind, "text": text, "message_id": getattr(message, "id", None),
+                         "link": getattr(message, "jump_url", "") if message is not None else ""})
+
+
 def _looks_like_log(text: str) -> bool:
     return bool(_LOG_WORDS.search(text or ""))
 
@@ -165,10 +172,10 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     # ── Exclude check (per-scan exclusion) ─────────────────
     if excluded_names:
         if option_keys & excluded_names:
-            result.flagged_messages.append(f"⏭️ **{parsed.username}** excluded from this scan.")
+            _flag(result, message, "excluded", f"⏭️ **{parsed.username}** excluded from this scan.")
             return "flag"
         if parsed.lore_name and name_key(parsed.lore_name) in excluded_names:
-            result.flagged_messages.append(f"⏭️ **{parsed.lore_name}** excluded from this scan.")
+            _flag(result, message, "excluded", f"⏭️ **{parsed.lore_name}** excluded from this scan.")
             return "flag"
 
     # ── Stat limit check ─────────────────────────────────────
@@ -176,7 +183,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
                   if abs(value) > MAX_STAT_PER_LOG]
     if over_limit:
         result.invalid_logs += 1
-        result.flagged_messages.append(
+        _flag(result, message, "over_limit",
             f"🚫 **{parsed.username}** — Rejected: {', '.join(over_limit)} exceeds "
             f"the max of {MAX_STAT_PER_LOG} per log. Please alert an NCO."
         )
@@ -205,7 +212,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     except Exception as exc:
         logger.exception("Sheets error while looking up '%s'.", parsed.username)
         result.errors += 1
-        result.flagged_messages.append(f"⚠️ Google Sheets error for **{parsed.username}**: {exc}")
+        _flag(result, message, "error", f"⚠️ Google Sheets error for **{parsed.username}**: {exc}")
         return "flag"
 
     if player is None:
@@ -215,7 +222,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
         except Exception:
             close = []
         hint = (" — closest on sheet: " + ", ".join(f"**{n}**" for n in close)) if close else ""
-        result.flagged_messages.append(f"❌ Player not found — Username: **{parsed.username}**{hint}")
+        _flag(result, message, "not_found", f"❌ Player not found — Username: **{parsed.username}**{hint}")
         result.issues.append(ScanIssue(
             kind="not_found", username=parsed.username, lore_name=parsed.lore_name,
             message_id=message.id, jump_url=getattr(message, "jump_url", ""), suggestions=close,
@@ -233,7 +240,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     # ── Ranklock / training ban — recorded so the log isn't flagged again ──
     lock = await db.is_ranklocked(player.username)
     if lock:
-        result.flagged_messages.append(
+        _flag(result, message, "held",
             f"🔒 **{parsed.username}** is rank-locked" + (f" ({lock.reason})" if lock.reason else "")
             + " — EP/TP/MP skipped."
         )
@@ -241,7 +248,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
 
     tban = await db.is_trainingbanned(player.username)
     if tban:
-        result.flagged_messages.append(
+        _flag(result, message, "held",
             f"🚫 **{parsed.username}** is training banned" + (f" ({tban.reason})" if tban.reason else "")
             + " — EP/TP/MP skipped."
         )
@@ -250,7 +257,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
     # ── Lore name validation (accepts partial/first-name matches) ──
     if parsed.lore_name and player.lore_name and not lore_matches(parsed.lore_name, player.lore_name):
         result.lore_mismatches += 1
-        result.flagged_messages.append(
+        _flag(result, message, "lore",
             f"⚠️ Lore mismatch for **{parsed.username}** — "
             f"Sheet: *{player.lore_name}* / Log: *{parsed.lore_name}*"
         )
@@ -267,7 +274,7 @@ async def _check_player(parsed, message, channel, dm_user, excluded_names, force
 
 
 LOG_ALERT_KEY = "log_alert"
-DEFAULT_LOG_ALERT = {"max": 5, "hours": 24}
+DEFAULT_LOG_ALERT = {"max": 10, "hours": 24}   # a heads-up only — points are never blocked
 _alerted: dict[str, int] = {}   # player → how many logs they had when we last warned
 
 
@@ -281,9 +288,10 @@ async def log_alert_settings() -> dict:
 
 async def check_log_alerts(usernames: list[str]) -> list[str]:
     """
-    Post 🚨 to the audit channel for players with more than the allowed number
-    of logs counted in the window (default: more than 5 in 24 hours). A player
-    is only warned again if their count goes up further.
+    Post a big 🚨 heads-up to the audit channel for players with more logs
+    counted in the window than the alert level (default: more than 10 in 24
+    hours). Busy event days are normal, so nothing is blocked — it's just so
+    staff notice. A player is only flagged again if their count goes up.
     """
     cfg = await log_alert_settings()
     if not cfg.get("max"):
@@ -300,9 +308,12 @@ async def check_log_alerts(usernames: list[str]) -> list[str]:
         tp = sum(c["tp"] for c in credits)
         mp = sum(c["mp"] for c in credits)
         dms = sorted({c["dm"] for c in credits})
-        text = (f"🚨 **{name}** has had **{count} logs** counted in the last {cfg['hours']}h "
-                f"(limit {cfg['max']}) — EP +{ep:g}, TP +{tp:g}, MP +{mp:g} · scanned by {', '.join(dms)} · "
-                f"check `/logcount username:{name}`")
+        text = (f"# 🚨 High log activity\n"
+                f"**{name}** has had **{count} logs** counted in the last **{cfg['hours']}h** "
+                f"(alert level: {cfg['max']})\n"
+                f"> EP +{ep:g} · TP +{tp:g} · MP +{mp:g}\n"
+                f"> Scanned by: {', '.join(dms)}\n"
+                f"-# Just a heads-up — nothing was blocked. Details: `/logcount username:{name}`")
         await db.audit(text)
         posted.append(text)
     return posted
@@ -335,9 +346,8 @@ async def run_scan(
     cache = sheets.SheetCache()
     for tab, exc in (await cache.preload()).items():
         result.errors += 1
-        result.flagged_messages.append(
-            f"⚠️ Could not read sheet **{tab}**: {exc} — players on it will show as not found."
-        )
+        _flag(result, None, "error",
+              f"⚠️ Could not read sheet **{tab}**: {exc} — players on it will show as not found.")
 
     # Players that passed every check; their points are written in one batch at the end
     pending: list[tuple[discord.Message, ParsedLog, object, str]] = []
@@ -362,7 +372,7 @@ async def run_scan(
                 preview = " ".join(full_text.split())[:80]
                 line = f"❓ Couldn't read this log: “{preview}”"
                 result.unreadable += 1
-                result.flagged_messages.append(line)
+                _flag(result, message, "unreadable", line)
                 messages[message.id] = {"message": message, "flagged": True, "held": False, "new": 0,
                                         "lines": [line]}
             continue
@@ -401,7 +411,7 @@ async def run_scan(
             logger.error("Failed to update sheets for '%s': %s", parsed.username, exc)
             result.errors += 1
             line = f"⚠️ Sheet update failed for **{parsed.username}**: {exc}"
-            result.flagged_messages.append(line)
+            _flag(result, message, "error", line)
             state["lines"].append(line)
             state["flagged"] = True
             continue
@@ -419,6 +429,9 @@ async def run_scan(
 
         state["new"] += 1
         result.credited_players.append(player.username)
+        result.credit_rows.append({"username": player.username, "ep": parsed.ep, "tp": parsed.tp,
+                                   "mp": parsed.mp, "message_id": message.id,
+                                   "link": getattr(message, "jump_url", "")})
         result.credited.append(f"**{player.username}** " + " ".join(
             f"+{v:g} {k}" for k, v in (("EP", parsed.ep), ("TP", parsed.tp), ("MP", parsed.mp)) if v) or "+0")
         result.new_processed += 1
@@ -434,6 +447,7 @@ async def run_scan(
             await db.increment_dm_score(dm_user.id, str(dm_user), logs=1)
         if state["flagged"] and not _reacted(state["message"], FLAG):
             result.new_flags += 1
+            result.new_flag_ids.append(state["message"].id)
             link = getattr(state["message"], "jump_url", "")
             result.new_flag_lines += [line + (f" — {link}" if link else "") for line in state["lines"]]
         await _mark(state["message"], FLAG if state["flagged"] else DONE, bot_member)

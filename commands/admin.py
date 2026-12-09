@@ -4,8 +4,9 @@
                               (every 10 min … 24 h); results go to report_channel or the audit channel
 /autoscan remove channel
 /autoscan list
-/logalert max hours           — warn in the audit channel when a player gets more than `max` logs
-                                counted within `hours` (default 5 in 24h; max 0 = off)
+/logalert max hours           — big heads-up in the audit channel when a player gets more than `max`
+                                logs counted within `hours` (default 10 in 24h; max 0 = off).
+                                Nothing is ever blocked.
 
 With delete_counted (on by default) logs that were fully counted (✅) are
 deleted after each auto-scan. Logs that went wrong (⚠️) or had someone skipped
@@ -29,6 +30,7 @@ import config
 from commands.scan import _scans_running, chunk_lines
 from services import database_service as db
 from services.discord_service import run_scan
+from services.scan_report import breakdown
 
 logger = logging.getLogger("bot.cmd.admin")
 
@@ -106,20 +108,15 @@ async def delete_counted(channel, messages) -> int:
 
 def report_lines(channel_name: str, result, deleted: int = 0) -> list[str]:
     """
-    Everything an auto-scan did, for the audit channel: who was credited and
-    with what, which logs need a look and why, and how many were deleted.
+    Everything an auto-scan did, as the same clean breakdown /scan uses —
+    only logs credited or flagged for the first time, plus deletions.
     Empty when the run changed nothing (so a 10-minute scan isn't noisy).
     """
-    lines = []
-    if result.credited:
-        lines.append(f"✅ **Credited ({len(result.credited)})** — EP +{result.ep_added:g}, "
-                     f"TP +{result.tp_added:g}, MP +{result.mp_added:g}")
-        lines += [f"• {c}" for c in result.credited]
-    if result.new_flags:
-        lines.append(f"⚠️ **Needs a look ({result.new_flags} log(s))** — use `/fix` on #{channel_name}")
-        lines += [f"• {line}" for line in result.new_flag_lines]
+    if not (result.credit_rows or result.new_flag_ids or deleted):
+        return []
+    lines = breakdown(result, only_new=True)
     if deleted:
-        lines.append(f"🗑️ **Deleted {deleted} counted log(s)**")
+        lines += ["", f"🗑️ **Deleted {deleted} counted log(s)**"]
     return lines
 
 
@@ -258,8 +255,8 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
     tree.add_command(group)
 
-    @tree.command(name="logalert", description="Warn in the audit channel when a player gets too many logs counted")
-    @app_commands.describe(max="More than this many logs… (0 turns alerts off)", hours="…within this many hours")
+    @tree.command(name="logalert", description="Heads-up in the audit channel when a player gets lots of logs (never blocks)")
+    @app_commands.describe(max="Alert when a player has more than this many logs… (0 = off)", hours="…within this many hours")
     async def logalert_command(interaction: discord.Interaction, max: app_commands.Range[int, 0, 100],
                                hours: app_commands.Range[int, 1, 168] = 24):
         if not _staff(interaction):
@@ -268,7 +265,9 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         from services.discord_service import LOG_ALERT_KEY
         await db.set_setting(LOG_ALERT_KEY, json.dumps({"max": max, "hours": hours}))
         await interaction.response.send_message(
-            f"🚨 Alerts {'off' if not max else f'when a player gets more than **{max}** logs counted within **{hours}h**'}.",
+            ("🚨 Alerts off." if not max else
+             f"🚨 You'll get a big heads-up in the audit channel when a player has more than **{max}** logs "
+             f"counted within **{hours}h**. Nothing is blocked."),
             ephemeral=True)
         await db.log_command(interaction.user.id, str(interaction.user), "logalert",
                              details=f"max {max} per {hours}h", channel_name=getattr(interaction.channel, "name", ""))
