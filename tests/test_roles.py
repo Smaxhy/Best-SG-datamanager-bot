@@ -252,4 +252,6 @@ async def test_fieldpromo_updates_roles(monkeypatch):
     inter = _interaction(g)
     await _cb(fieldpromo, "fieldpromo")(inter, "Smaxhy", app_commands.Choice(name="PFC", value="PFC"))
     assert "Private First Class" in m.names() and "Private" not in m.names()
-    assert "🎭 **Smaxhy** +Private First Class −Private" in inter.sent
+    # Roles change quietly: the only reply is the usual field-promotion message
+    assert not any(isinstance(x, str) and "🎭" in x for x in inter.sent)
+    assert [x.title for x in inter.sent if isinstance(x, discord.Embed)] == ["🎖️ Field Promotion"]
