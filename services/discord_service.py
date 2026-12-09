@@ -369,8 +369,9 @@ async def run_scan(
 
     result.players_updated = len(players_touched)
 
-    # Finalise scan audit
-    await db.increment_dm_scans(dm_user.id, str(dm_user))
+    # Finalise scan audit (automatic scans by the bot don't go on the DM leaderboard)
+    if not getattr(dm_user, "bot", False):
+        await db.increment_dm_scans(dm_user.id, str(dm_user))
     await db.finish_scan_record(
         scan_id,
         messages_checked=result.messages_checked,

@@ -17,7 +17,7 @@ from discord.ext import tasks
 
 import config
 from services.database_service import init_db
-from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles
+from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles, insights, undoscan, admin
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -47,11 +47,15 @@ class DataManagerBot(discord.Client):
 
     @tasks.loop(minutes=5)
     async def housekeeping(self) -> None:
-        """Every 5 minutes: lift expired training bans (and give the channel back)."""
+        """Every 5 minutes: lift expired training bans, and run any auto-scans that are due."""
         try:
             await trainingban.expire_training_bans(self)
         except Exception:
             logger.exception("Training ban clean-up failed.")
+        try:
+            await admin.run_due_autoscans(self)
+        except Exception:
+            logger.exception("Auto-scans failed.")
 
     @housekeeping.before_loop
     async def _before_housekeeping(self) -> None:
@@ -102,6 +106,10 @@ class DataManagerBot(discord.Client):
         fieldpromo.register(self.tree, self)
         sortranks.register(self.tree, self)
         syncroles.register(self.tree, self)
+        insights.register(self.tree, self)
+        undoscan.register(self.tree, self)
+        admin.register(self.tree, self)
+        admin.install_audit_hook(self)
 
         self.housekeeping.start()
         ok, storage = config.storage_status()
