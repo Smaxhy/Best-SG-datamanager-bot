@@ -12,6 +12,7 @@ from discord import app_commands
 import config
 from services import sheets_service as sheets
 from services import database_service as db
+from services import role_service
 
 
 def _has_permission(interaction: discord.Interaction) -> bool:
@@ -78,3 +79,5 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         )
         embed.add_field(name="By", value=interaction.user.mention)
         await interaction.followup.send(embed=embed)
+        # Off the sheet → their rank/unit/squad roles go too
+        await role_service.report(interaction, sorted({p.username for p in rows}), f"/deathlog by {interaction.user}")

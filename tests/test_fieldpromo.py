@@ -76,7 +76,7 @@ async def test_field_promo_skips_requirements_and_keeps_points(callback, monkeyp
     inter = _interaction(NCO)
     await callback(inter, "Smaxhy", C("PFC"), reason="Outstanding at the raid")
 
-    embed = inter.followup.sent[-1]
+    (embed,) = [m for m in inter.followup.sent if isinstance(m, discord.Embed)]
     assert embed.title == "🎖️ Field Promotion"
     assert "**PVT** → **PFC**" in embed.description and "EP 1 · TP 0 · MP 0" in embed.description
     # Smaxhy (now PFC) moves above the PVT with their whole line; points untouched
@@ -96,7 +96,8 @@ async def test_field_promo_into_detachment_keeps_all_points(callback, monkeypatc
     rook, anc = tabs["[D] ROOK"], tabs["[C] ANCILLARY"]
     assert (rook.cell(2, 5), rook.cell(2, 6), rook.cell(2, 8)) == ("PVT", "Newbie", "1")
     assert anc.cell(2, 2) == ""  # removed from Ancillary
-    assert "Rook / Charlie" in inter.followup.sent[-1].description
+    (embed,) = [m for m in inter.followup.sent if isinstance(m, discord.Embed)]
+    assert "Rook / Charlie" in embed.description
 
 
 async def test_data_manager_alone_cannot_field_promote(callback, monkeypatch):

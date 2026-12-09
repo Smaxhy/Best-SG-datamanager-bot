@@ -921,6 +921,70 @@ async def _sort_table_at(ws, header_row: int, username_col: int) -> str | None:
     return None
 
 
+# ── Where each player sits (for Discord role syncing) ────────────────
+
+def _unit_of(sheet_name: str) -> str | None:
+    up = sheet_name.upper()
+    if "ANCIL" in up:
+        return "ANCILLARY"
+    if "ROOK" in up:
+        return "ROOK"
+    if "BASTION" in up:
+        return "BASTION"
+    return None
+
+
+def _squad_tables(all_values: list[list], sections: list[dict], sheet_name: str) -> dict[tuple, str]:
+    """{(header_row, username_col): "Charlie"/"Delta"/…} for a Rook/Bastion tab."""
+    key = next((k for k in SUBDIVISION_MAP if _tab_key(k) == _tab_key(sheet_name)), None)
+    if key is None:
+        key = next((k for k in SUBDIVISION_MAP if _unit_of(k) == _unit_of(sheet_name)), None)
+    out = {}
+    for squad in SUBDIVISION_MAP.get(key, {}):
+        for sec in _subdivision_sections(sections, key, squad, all_values):
+            out.setdefault((sec["header_row"], sec["username_col"]), squad)
+    return out
+
+
+async def player_placements(cache: SheetCache | None = None) -> dict[str, dict]:
+    """
+    Everyone on Ancillary, Rook and Bastion:
+    {name_key(username): {"username": str, "places": [{"unit", "squad", "rank"}, ...]}}
+    Ancillary has no rank column — everyone there is a recruit (RCT).
+    """
+    cache = cache or SheetCache()
+    people: dict[str, dict] = {}
+    for sheet_name in sortable_tabs():
+        unit = _unit_of(sheet_name)
+        try:
+            ws, all_values = await cache.read(sheet_name)
+        except Exception:
+            logger.exception("Could not read '%s' for role sync.", sheet_name)
+            continue
+        if ws is None or unit is None:
+            continue
+        sections = [sec for sec in _find_table_sections(all_values) if "EP" in sec["headers"]]
+        squads = _squad_tables(all_values, sections, sheet_name) if unit != "ANCILLARY" else {}
+        for sec in sections:
+            ucol = sec["username_col"]
+            player_rows = [r for r, row in _section_rows(all_values, sec)
+                           if ucol < len(row) and str(row[ucol]).strip()]
+            rank_col = _rank_column(all_values, sec, player_rows)
+            for r in player_rows:
+                row = all_values[r]
+                username = str(row[ucol]).strip()
+                rank = str(row[rank_col]).strip().upper() if rank_col is not None and rank_col < len(row) else ""
+                if unit == "ANCILLARY" and not rank:
+                    rank = "RCT"
+                entry = people.setdefault(name_key(username), {"username": username, "places": []})
+                entry["places"].append({
+                    "unit": unit,
+                    "squad": squads.get((sec["header_row"], ucol)),
+                    "rank": rank or None,
+                })
+    return people
+
+
 async def sort_ranks() -> dict[str, list[tuple[str, str]]]:
     """
     /sortranks: sort every player table on Rook, Bastion and Ancillary.

@@ -19,6 +19,7 @@ from discord import app_commands
 import config
 from commands.promote import PROMOTION_CHANNEL_ID, _blocked_by_ranklock
 from services import database_service as db
+from services import role_service
 from services import sheets_service as sheets
 
 VALID_SUBDIVISIONS = {
@@ -146,6 +147,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
             embed.add_field(name="Reason", value=reason[:1024], inline=False)
         embed.add_field(name="By", value=interaction.user.mention)
         await interaction.followup.send(embed=embed)
+        await role_service.report(interaction, [player.username], f"/fieldpromo by {interaction.user}")
 
         await db.increment_dm_score(interaction.user.id, str(interaction.user), logs=1)
 

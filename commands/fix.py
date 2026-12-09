@@ -21,6 +21,7 @@ import config
 from commands.scan import _scans_running, _send, chunk_lines, has_required_role
 from services import database_service as db
 from services import fix_service
+from services import role_service
 from services.discord_service import run_scan
 
 logger = logging.getLogger("bot.cmd.fix")
@@ -148,6 +149,9 @@ async def apply_and_rescan(interaction: discord.Interaction, channel: discord.Te
 
     for chunk in chunk_lines("**🛠️ Fix results**", lines):
         await _send(interaction, chunk)
+
+    if done:
+        await role_service.report(interaction, [f.username for f in chosen], f"/fix by {interaction.user}")
 
 
 def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:

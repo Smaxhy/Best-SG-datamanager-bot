@@ -17,6 +17,7 @@ from discord import app_commands
 import config
 from services import sheets_service as sheets
 from services import database_service as db
+from services import role_service
 
 
 def _has_permission(interaction: discord.Interaction) -> bool:
@@ -184,6 +185,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
                 )
             embed.add_field(name="By", value=interaction.user.mention)
             await interaction.followup.send(embed=embed)
+            await role_service.report(interaction, [player.username], f"/promote by {interaction.user}")
 
             # Log as weekly DM score
             await db.increment_dm_score(interaction.user.id, str(interaction.user), logs=1)
@@ -245,6 +247,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
             embed.set_footer(text=f"Sheet: {player.sheet_name}")
             embed.add_field(name="By", value=interaction.user.mention)
             await interaction.followup.send(embed=embed)
+            await role_service.report(interaction, [player.username], f"/promote by {interaction.user}")
 
             # Log promotion as weekly DM score
             await db.increment_dm_score(interaction.user.id, str(interaction.user), logs=1)
