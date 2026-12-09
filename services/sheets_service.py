@@ -946,20 +946,57 @@ def _squad_tables(all_values: list[list], sections: list[dict], sheet_name: str)
     return out
 
 
-async def player_placements(cache: SheetCache | None = None) -> dict[str, dict]:
+def _flag_columns(all_values: list[list], section: dict, rows: list[int]) -> tuple[int | None, int | None]:
     """
-    Everyone on Ancillary, Rook and Bastion:
-    {name_key(username): {"username": str, "places": [{"unit", "squad", "rank"}, ...]}}
+    (exam column, scouted column). Uses the EXAM / SCOUTED headers when the
+    sheet has them; otherwise finds them from the data — a tick-box column
+    (TRUE/FALSE) for the exam, and a column of "Scouted"/"Unscouted" values.
+    """
+    headers = section["headers"]
+    start, end = section.get("span") or (min(headers.values()), max(headers.values()))
+
+    def values(c):
+        return [str(all_values[r][c]).strip() for r in rows if c < len(all_values[r])]
+
+    exam = headers.get("EXAM")
+    scouted = headers.get("SCOUTED")
+    for c in range(start, end + 1):
+        vals = [v for v in values(c) if v]
+        if not vals or c in headers.values():
+            continue
+        if exam is None and all(v.upper() in ("TRUE", "FALSE") for v in vals):
+            exam = c
+        if scouted is None and any("SCOUT" in v.upper() for v in vals):
+            scouted = c
+    return exam, scouted
+
+
+def _yes(value) -> bool | None:
+    v = str(value).strip().upper()
+    if not v:
+        return None
+    if v in ("TRUE", "YES", "SCOUTED", "✅"):
+        return True
+    if v in ("FALSE", "NO", "UNSCOUTED", "NOT SCOUTED", "❌"):
+        return False
+    return None
+
+
+async def roster(cache: SheetCache | None = None) -> list[dict]:
+    """
+    Everyone on Ancillary, Rook and Bastion, one dict per row:
+    username, lore_name, sheet, unit, squad, rank, ep, tp, mp, exam, scouted.
     Ancillary has no rank column — everyone there is a recruit (RCT).
+    exam / scouted are True/False, or None when the table doesn't track it.
     """
     cache = cache or SheetCache()
-    people: dict[str, dict] = {}
+    rows_out: list[dict] = []
     for sheet_name in sortable_tabs():
         unit = _unit_of(sheet_name)
         try:
             ws, all_values = await cache.read(sheet_name)
         except Exception:
-            logger.exception("Could not read '%s' for role sync.", sheet_name)
+            logger.exception("Could not read '%s' for the roster.", sheet_name)
             continue
         if ws is None or unit is None:
             continue
@@ -970,18 +1007,32 @@ async def player_placements(cache: SheetCache | None = None) -> dict[str, dict]:
             player_rows = [r for r, row in _section_rows(all_values, sec)
                            if ucol < len(row) and str(row[ucol]).strip()]
             rank_col = _rank_column(all_values, sec, player_rows)
+            exam_col, scouted_col = _flag_columns(all_values, sec, player_rows)
             for r in player_rows:
                 row = all_values[r]
-                username = str(row[ucol]).strip()
+                p = _build_player(row, sec["headers"], ws.title, r)
                 rank = str(row[rank_col]).strip().upper() if rank_col is not None and rank_col < len(row) else ""
                 if unit == "ANCILLARY" and not rank:
                     rank = "RCT"
-                entry = people.setdefault(name_key(username), {"username": username, "places": []})
-                entry["places"].append({
-                    "unit": unit,
-                    "squad": squads.get((sec["header_row"], ucol)),
-                    "rank": rank or None,
+                rows_out.append({
+                    "username": p.username, "lore_name": p.lore_name, "sheet": ws.title, "row": r + 1,
+                    "unit": unit, "squad": squads.get((sec["header_row"], ucol)), "rank": rank or None,
+                    "ep": p.ep, "tp": p.tp, "mp": p.mp,
+                    "exam": _yes(row[exam_col]) if exam_col is not None and exam_col < len(row) else None,
+                    "scouted": _yes(row[scouted_col]) if scouted_col is not None and scouted_col < len(row) else None,
                 })
+    return rows_out
+
+
+async def player_placements(cache: SheetCache | None = None) -> dict[str, dict]:
+    """
+    Everyone on Ancillary, Rook and Bastion, grouped by player:
+    {name_key(username): {"username": str, "places": [{"unit", "squad", "rank"}, ...]}}
+    """
+    people: dict[str, dict] = {}
+    for p in await roster(cache):
+        entry = people.setdefault(name_key(p["username"]), {"username": p["username"], "places": []})
+        entry["places"].append({"unit": p["unit"], "squad": p["squad"], "rank": p["rank"]})
     return people
 
 

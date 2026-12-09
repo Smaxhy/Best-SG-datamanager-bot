@@ -15,7 +15,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import config
-from models import Base, ProcessedLog, DataManagerStats, ScanHistory, CommandLog, RankLock, TrainingBan, LogEntry
+from models import Base, ProcessedLog, DataManagerStats, ScanHistory, CommandLog, RankLock, TrainingBan, LogEntry, Setting
 
 logger = logging.getLogger("bot.database")
 
@@ -390,6 +390,10 @@ async def add_dm_logs(dm_id: int, dm_name: str, logs: int) -> int:
 
 # ── Command logging ──────────────────────────────────────────────────
 
+# Set by the bot at start-up: posts each logged command to the audit channel.
+audit_hook = None
+
+
 async def log_command(
     user_id: int, username: str, command: str,
     details: str | None = None, channel_name: str = "",
@@ -404,6 +408,46 @@ async def log_command(
         )
         session.add(entry)
         await session.commit()
+    await audit(f"`/{command}` by **{username}**" + (f" — {details}" if details else ""))
+
+
+async def audit(text: str) -> None:
+    """Post a line to the audit channel, if one is set. Never raises."""
+    if audit_hook is None:
+        return
+    try:
+        await audit_hook(text)
+    except Exception:
+        logger.exception("Audit post failed.")
+
+
+# ── Settings ─────────────────────────────────────────────────────────
+
+async def get_setting(key: str, default: str = "") -> str:
+    async with async_session() as session:
+        row = await session.get(Setting, key)
+        return row.value if row else default
+
+
+async def set_setting(key: str, value: str | None) -> None:
+    """Save a setting; None deletes it."""
+    async with async_session() as session:
+        row = await session.get(Setting, key)
+        if value is None:
+            if row:
+                await session.delete(row)
+        elif row:
+            row.value = value
+        else:
+            session.add(Setting(key=key, value=value))
+        await session.commit()
+
+
+async def recent_scans(channel_id: int, limit: int = 10) -> list[ScanHistory]:
+    async with async_session() as session:
+        stmt = (select(ScanHistory).where(ScanHistory.channel_id == channel_id)
+                .order_by(ScanHistory.id.desc()).limit(limit))
+        return list((await session.execute(stmt)).scalars().all())
 
 
 async def get_recent_commands(hours: int = 24) -> list[CommandLog]:

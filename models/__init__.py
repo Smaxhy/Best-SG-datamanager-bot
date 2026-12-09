@@ -6,5 +6,6 @@ from models.command_log import CommandLog
 from models.rank_lock import RankLock
 from models.training_ban import TrainingBan
 from models.log_entry import LogEntry
+from models.setting import Setting
 
-__all__ = ["Base", "ProcessedLog", "DataManagerStats", "ScanHistory", "CommandLog", "RankLock", "TrainingBan", "LogEntry"]
+__all__ = ["Base", "ProcessedLog", "DataManagerStats", "ScanHistory", "CommandLog", "RankLock", "TrainingBan", "LogEntry", "Setting"]

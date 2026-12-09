@@ -154,6 +154,12 @@ async def _scan(
         await _send(interaction, "💥 Scan failed due to an internal error. Check the logs.")
         return
 
+    await db.audit(
+        f"📊 Scan of **#{result.channel_name}** by **{interaction.user}**: {result.new_processed} log(s) credited "
+        f"(EP +{result.ep_added:g}, TP +{result.tp_added:g}, MP +{result.mp_added:g})"
+        + (f" · {len(result.flagged_messages)} flagged" if result.flagged_messages else "")
+    )
+
     # ── Fetch DM's current weekly score ──────────────────────
     from services.database_service import get_dm_current_week
     dm_week = await get_dm_current_week(interaction.user.id)
