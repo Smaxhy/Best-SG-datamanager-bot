@@ -13,6 +13,7 @@ import sys
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 
 import config
 from services.database_service import init_db
@@ -43,6 +44,18 @@ class DataManagerBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.tree.on_error = self.on_app_command_error
         self._guild_commands_cleared = False
+
+    @tasks.loop(minutes=5)
+    async def housekeeping(self) -> None:
+        """Every 5 minutes: lift expired training bans (and give the channel back)."""
+        try:
+            await trainingban.expire_training_bans(self)
+        except Exception:
+            logger.exception("Training ban clean-up failed.")
+
+    @housekeeping.before_loop
+    async def _before_housekeeping(self) -> None:
+        await self.wait_until_ready()
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -89,6 +102,10 @@ class DataManagerBot(discord.Client):
         fieldpromo.register(self.tree, self)
         sortranks.register(self.tree, self)
         syncroles.register(self.tree, self)
+
+        self.housekeeping.start()
+        ok, storage = config.storage_status()
+        (logger.info if ok else logger.warning)("Storage: %s", storage)
 
         # Sync globally only
         await self.tree.sync()

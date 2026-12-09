@@ -10,6 +10,7 @@ from __future__ import annotations
 import discord
 from discord import app_commands
 
+import config
 from commands.scan import _send, chunk_lines, has_required_role
 from services import sheets_service as sheets
 
@@ -65,5 +66,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         except Exception as exc:
             await _send(interaction, f"💥 Couldn't read the spreadsheet: {exc}")
             return
-        for chunk in chunk_lines("**🔎 Sheet check** — how the bot sees the spreadsheet", format_report(report)):
+        ok, storage = config.storage_status()
+        lines = [f"💾 Bot memory: {storage}", ""] + format_report(report)
+        for chunk in chunk_lines("**🔎 Sheet check** — how the bot sees the spreadsheet", lines):
             await _send(interaction, chunk)

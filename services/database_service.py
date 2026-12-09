@@ -9,12 +9,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import config
-from models import Base, ProcessedLog, DataManagerStats, ScanHistory, CommandLog, RankLock, TrainingBan
+from models import Base, ProcessedLog, DataManagerStats, ScanHistory, CommandLog, RankLock, TrainingBan, LogEntry
 
 logger = logging.getLogger("bot.database")
 
@@ -86,6 +87,73 @@ async def record_processed_log(
         )
         session.add(log)
         await session.commit()
+
+
+# ── Per-player log entries ───────────────────────────────────────────
+
+async def entry_status(message_id: int, player_key: str) -> str | None:
+    """
+    How this player's part of this message was handled before: "success",
+    "skipped_…", or None if never. Messages processed before per-player
+    entries existed (one player per message) count via processed_logs.
+    """
+    async with async_session() as session:
+        row = (await session.execute(
+            select(LogEntry.status).where(LogEntry.message_id == message_id, LogEntry.player_key == player_key)
+        )).scalar()
+        if row is not None:
+            return row
+        legacy = (await session.execute(
+            select(ProcessedLog.status).where(ProcessedLog.discord_message_id == message_id)
+        )).scalar()
+        return legacy
+
+
+async def record_entry(**fields) -> bool:
+    """Save a LogEntry. False if this message+player was already recorded."""
+    async with async_session() as session:
+        session.add(LogEntry(**fields))
+        try:
+            await session.commit()
+            return True
+        except IntegrityError:
+            await session.rollback()
+            return False
+
+
+async def delete_entry(message_id: int, player_key: str) -> None:
+    async with async_session() as session:
+        await session.execute(
+            delete(LogEntry).where(LogEntry.message_id == message_id, LogEntry.player_key == player_key)
+        )
+        await session.execute(delete(ProcessedLog).where(ProcessedLog.discord_message_id == message_id))
+        await session.commit()
+
+
+async def entries_for_scan(scan_id: int) -> list[LogEntry]:
+    async with async_session() as session:
+        return list((await session.execute(select(LogEntry).where(LogEntry.scan_id == scan_id))).scalars().all())
+
+
+async def delete_entries_for_scan(scan_id: int) -> None:
+    async with async_session() as session:
+        await session.execute(delete(LogEntry).where(LogEntry.scan_id == scan_id))
+        await session.commit()
+
+
+async def last_credit_by_player(since: datetime) -> dict[str, datetime]:
+    """{lowercased username: most recent time a log credited them} since *since*."""
+    out: dict[str, datetime] = {}
+    async with async_session() as session:
+        for name, when in (await session.execute(
+            select(LogEntry.username, LogEntry.created_at).where(LogEntry.created_at >= since)
+        )).all():
+            out[name.lower()] = max(out.get(name.lower(), when), when)
+        for name, when in (await session.execute(
+            select(ProcessedLog.username, ProcessedLog.processed_at).where(ProcessedLog.processed_at >= since)
+        )).all():
+            out[name.lower()] = max(out.get(name.lower(), when), when)
+    return out
 
 
 # ── Data Manager weekly stats ────────────────────────────────────────
@@ -413,6 +481,15 @@ async def get_all_ranklocks() -> list[RankLock]:
 
 # ── Training ban functions ──────────────────────────────────────────
 
+def _ban_keys(stored: str) -> set[str]:
+    """A ban saved as "jessica cruz | smaxhy" (older bans used the nickname) matches "smaxhy" too."""
+    from parser.names import name_key
+    keys = {name_key(stored)}
+    if "|" in stored:
+        keys.add(name_key(stored.rsplit("|", 1)[1]))
+    return keys
+
+
 async def trainingban_player(
     username: str,
     banned_by_id: int,
@@ -423,65 +500,65 @@ async def trainingban_player(
 ) -> bool:
     """Ban a player from training. Returns True if newly banned, False if already banned."""
     async with async_session() as session:
-        stmt = select(TrainingBan).where(TrainingBan.username == username.lower())
-        result = await session.execute(stmt)
-        existing = result.scalar_one_or_none()
-        if existing:
-            return False
+        bans = list((await session.execute(select(TrainingBan))).scalars().all())
+        for ban in bans:
+            same = (discord_id is not None and ban.discord_id == discord_id) or (
+                _ban_keys(username) & _ban_keys(ban.username))
+            if same and not _is_expired(ban.expires_at):
+                return False
+            if same:  # an expired one still waiting for clean-up — replace it
+                await session.delete(ban)
+        await session.flush()
         expires = datetime.now(timezone.utc) + timedelta(hours=hours) if hours else None
-        ban = TrainingBan(
-            username=username.lower(),
+        session.add(TrainingBan(
+            username=username.strip().lower(),
             discord_id=discord_id,
             banned_by_id=banned_by_id,
             banned_by_name=banned_by_name,
             reason=reason,
             expires_at=expires,
-        )
-        session.add(ban)
+        ))
         await session.commit()
         return True
 
 
-async def trainingunban_player(username: str) -> bool:
-    """Unban a player from training. Returns True if unbanned, False if wasn't banned."""
+async def trainingunban_player(username: str, discord_id: int | None = None) -> bool:
+    """Lift a ban, found by Discord account first, then username. True if one was removed."""
     async with async_session() as session:
-        stmt = select(TrainingBan).where(TrainingBan.username == username.lower())
-        result = await session.execute(stmt)
-        existing = result.scalar_one_or_none()
-        if not existing:
-            return False
-        await session.delete(existing)
+        bans = list((await session.execute(select(TrainingBan))).scalars().all())
+        hits = [b for b in bans if discord_id is not None and b.discord_id == discord_id]
+        if not hits:
+            hits = [b for b in bans if _ban_keys(username) & _ban_keys(b.username)]
+        for ban in hits:
+            await session.delete(ban)
         await session.commit()
-        return True
+        return bool(hits)
 
 
 async def is_trainingbanned(username: str) -> TrainingBan | None:
-    """Check if a player is training-banned. Auto-removes expired bans."""
+    """The active ban for this (sheet) username, if any. Expired bans don't count."""
+    from parser.names import name_key
+    key = name_key(username)
     async with async_session() as session:
-        stmt = select(TrainingBan).where(TrainingBan.username == username.lower())
-        result = await session.execute(stmt)
-        ban = result.scalar_one_or_none()
-        if ban is None:
-            return None
-        if _is_expired(ban.expires_at):
-            await session.delete(ban)
-            await session.commit()
-            return None
-        return ban
+        for ban in (await session.execute(select(TrainingBan))).scalars().all():
+            if key in _ban_keys(ban.username) and not _is_expired(ban.expires_at):
+                return ban
+    return None
 
 
 async def get_all_trainingbans() -> list[TrainingBan]:
-    """Get all active training bans."""
+    """All active (not expired) training bans, newest first."""
     async with async_session() as session:
         stmt = select(TrainingBan).order_by(TrainingBan.banned_at.desc())
-        result = await session.execute(stmt)
-        bans = list(result.scalars().all())
-        # Auto-clean expired
-        active = []
-        for ban in bans:
-            if _is_expired(ban.expires_at):
-                await session.delete(ban)
-            else:
-                active.append(ban)
+        return [b for b in (await session.execute(stmt)).scalars().all() if not _is_expired(b.expires_at)]
+
+
+async def pop_expired_trainingbans() -> list[TrainingBan]:
+    """Delete and return bans whose time is up (the caller restores channel access)."""
+    async with async_session() as session:
+        bans = list((await session.execute(select(TrainingBan))).scalars().all())
+        expired = [b for b in bans if _is_expired(b.expires_at)]
+        for ban in expired:
+            await session.delete(ban)
         await session.commit()
-        return active
+        return expired

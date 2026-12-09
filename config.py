@@ -48,12 +48,29 @@ DETACHMENT_SHEETS: list[str] = [s.strip() for s in _SHEETS_RAW.split(",") if s.s
 SCAN_HOURS = _int_env("SCAN_HOURS", 48)
 
 # ── Database ─────────────────────────────────────────────────────────
-DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or "sqlite+aiosqlite:///./data/bot.db"
+# On Railway with a volume attached, keep the SQLite file on the volume so it
+# survives redeploys (RAILWAY_VOLUME_MOUNT_PATH is set by Railway).
+_VOLUME = (os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+_DEFAULT_DB = f"sqlite+aiosqlite:///{_VOLUME.rstrip('/')}/bot.db" if _VOLUME else "sqlite+aiosqlite:///./data/bot.db"
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or _DEFAULT_DB
 # Railway/Heroku hand out plain postgres:// URLs; the bot needs the async driver.
 for _prefix in ("postgres://", "postgresql://"):
     if DATABASE_URL.startswith(_prefix):
         DATABASE_URL = "postgresql+asyncpg://" + DATABASE_URL[len(_prefix):]
         break
+
+
+def storage_status() -> tuple[bool, str]:
+    """(survives redeploys?, plain description) — shown by /sheetcheck and logged at start-up."""
+    if DATABASE_URL.startswith("postgresql"):
+        return True, "Postgres database — survives redeploys ✅"
+    on_railway = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"))
+    if _VOLUME and _VOLUME in DATABASE_URL:
+        return True, f"SQLite on the Railway volume ({_VOLUME}) — survives redeploys ✅"
+    if on_railway:
+        return False, ("SQLite with NO Railway volume — the bot's memory (counted logs, rank locks, "
+                       "training bans, DM leaderboard) is wiped on every redeploy ⚠️")
+    return True, "SQLite file (local)"
 
 # ── Valid game constants ─────────────────────────────────────────────
 VALID_RANKS = {"RCT", "PVT", "PFC", "LCPL"}
