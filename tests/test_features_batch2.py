@@ -214,19 +214,63 @@ async def test_autoscan_commands(monkeypatch):
     group = _cb(admin, "autoscan")
     add, remove, show = (group.get_command(n).callback for n in ("add", "remove", "list"))
     ch = SimpleNamespace(id=500, name="rook-logs", mention="<#500>")
+    report = SimpleNamespace(id=600, name="scan-results", mention="<#600>")
+    every_20 = app_commands.Choice(name="20 minutes", value=20)
+
     inter = _inter(role=11)
-    await add(inter, ch, 4)
-    assert "every **4h**" in inter.sent[0] and "No audit channel" in inter.sent[0]
-    assert (await admin.load_autoscans()) == {"500": {"hours": 4, "last": None}}
+    await add(inter, ch, every_20)
+    assert "every **20 minutes**" in inter.sent[0] and "No report channel" in inter.sent[0]
+    assert (await admin.load_autoscans()) == {"500": {"minutes": 20, "last": None}}
+
+    inter = _inter(role=11)
+    await add(inter, ch, app_commands.Choice(name="1 hour", value=60), report)
+    assert "Results go to <#600>" in inter.sent[0]
+    assert (await admin.load_autoscans()) == {"500": {"minutes": 60, "last": None, "report": "600"}}
+
     inter = _inter(role=11)
     await show(inter)
-    assert "<#500> every **4h**" in inter.sent[0]
+    assert "<#500> every **1h** → <#600>" in inter.sent[0]
     inter = _inter(role=11)
     await remove(inter, ch)
     assert await admin.load_autoscans() == {}
     inter = _inter(role=7)
-    await add(inter, ch, 4)
+    await add(inter, ch, every_20)
     assert "Only Staff or NCOs" in inter.sent[0]
+
+
+def test_every_choice_offers_the_usual_intervals():
+    labels = [label for label, _ in admin.INTERVALS]
+    assert labels[:4] == ["10 minutes", "20 minutes", "30 minutes", "1 hour"] and "24 hours" in labels
+    assert admin.interval_minutes({"hours": 6}) == 360          # settings saved before this change
+    assert (admin.interval_label(20), admin.interval_label(120)) == ("20 min", "2h")
+
+
+async def test_autoscan_every_20_minutes_posts_to_its_report_channel_and_never_repeats(monkeypatch):
+    rook = rook_sheet(charlie=[["PVT", "Bob", "Bob Jones", "1", "0", "0"]])
+    install_sheets(monkeypatch, rook)
+    good, unknown = Msg(1, "Username: Bob\nEP: 2"), Msg(2, "Username: Ghost\nEP: 1")
+    channel = LogChannel([good, unknown])
+    channel.name = "rook-logs"
+    posted = []
+
+    class Report:
+        async def send(self, text, **kw):
+            posted.append(text)
+
+    chans = {channel.id: channel, 600: Report()}
+    bot = SimpleNamespace(get_channel=lambda cid: chans.get(cid),
+                          user=SimpleNamespace(id=1, bot=True, __str__=lambda s: "Bot"))
+    await admin.save_autoscans({str(channel.id): {"minutes": 20, "last": None, "report": "600"}})
+
+    t0 = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    assert await admin.run_due_autoscans(bot, t0) == 1
+    assert len(posted) == 1
+    assert "1 log(s) credited (EP +2" in posted[0] and "⚠️ 1 new log(s) need a look" in posted[0]
+
+    assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=10)) == 0    # not due
+    assert await admin.run_due_autoscans(bot, t0 + timedelta(minutes=20)) == 1    # due again…
+    assert len(posted) == 1                                                       # …but nothing new to say
+    assert rook.cell(2, 8) == "3"                                                 # and Bob not counted twice
 
 
 # ── roster reads the real Ancillary layout ───────────────────────────
