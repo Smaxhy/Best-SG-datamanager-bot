@@ -58,5 +58,6 @@ class ScanResult:
     ep_added: int = 0
     tp_added: int = 0
     mp_added: int = 0
+    new_flags: int = 0   # logs that got ⚠️ for the first time this scan
     flagged_messages: list = field(default_factory=list)
     issues: list = field(default_factory=list)  # list[ScanIssue]

@@ -1,11 +1,13 @@
 """
 /setaudit [channel]          — post every sheet change the bot makes to a staff channel (empty = off)
-/autoscan add channel [hours] — scan a log channel automatically every N hours (default 6)
+/autoscan add channel every [report_channel] — scan a log channel automatically
+                              (every 10 min … 24 h); results go to report_channel or the audit channel
 /autoscan remove channel
 /autoscan list
 
-Staff/NCO only. Auto-scan summaries go to the audit channel. Logs counted by an
-automatic scan don't add to anyone's DM leaderboard score.
+Staff/NCO only. An auto-scan only posts when logs were newly counted or newly
+flagged, so a frequent scan doesn't repeat itself. Logs counted by an automatic
+scan don't add to anyone's DM leaderboard score.
 """
 
 from __future__ import annotations
@@ -56,15 +58,34 @@ def install_audit_hook(bot: discord.Client) -> None:
     db.audit_hook = post
 
 
-def summary(channel_name: str, result) -> str:
-    text = (f"🤖 Auto-scan **#{channel_name}**: {result.new_processed} log(s) credited "
-            f"(EP +{result.ep_added:g}, TP +{result.tp_added:g}, MP +{result.mp_added:g})")
-    flagged = len(result.flagged_messages)
-    if flagged:
-        text += f" · {flagged} flagged:\n" + "\n".join(result.flagged_messages[:10])
-        if flagged > 10:
-            text += f"\n… and {flagged - 10} more — run /scan there to see them all"
-    return text
+INTERVALS = [  # (label, minutes)
+    ("10 minutes", 10), ("20 minutes", 20), ("30 minutes", 30), ("1 hour", 60), ("2 hours", 120),
+    ("3 hours", 180), ("6 hours", 360), ("12 hours", 720), ("24 hours", 1440),
+]
+
+
+def interval_minutes(cfg: dict) -> int:
+    """Older entries were saved in hours."""
+    return int(cfg.get("minutes") or cfg.get("hours", 6) * 60)
+
+
+def interval_label(minutes: int) -> str:
+    if minutes % 60:
+        return f"{minutes} min"
+    return f"{minutes // 60}h"
+
+
+def summary(channel_name: str, result) -> str | None:
+    """What an auto-scan posts — only news: new credits and newly flagged logs. None = nothing new."""
+    parts = []
+    if result.new_processed:
+        parts.append(f"{result.new_processed} log(s) credited "
+                     f"(EP +{result.ep_added:g}, TP +{result.tp_added:g}, MP +{result.mp_added:g})")
+    if result.new_flags:
+        parts.append(f"⚠️ {result.new_flags} new log(s) need a look — use `/fix` on #{channel_name}")
+    if not parts:
+        return None
+    return f"🤖 Auto-scan **#{channel_name}**: " + " · ".join(parts)
 
 
 async def run_due_autoscans(bot: discord.Client, now: datetime | None = None) -> int:
@@ -74,7 +95,8 @@ async def run_due_autoscans(bot: discord.Client, now: datetime | None = None) ->
     ran = 0
     for cid, cfg in list(data.items()):
         last = datetime.fromisoformat(cfg["last"]) if cfg.get("last") else None
-        if last and now - last < timedelta(hours=cfg.get("hours", 6)):
+        # 2-minute slack: the check runs every 5 minutes, so "20 min" shouldn't slip to 25
+        if last and now - last < timedelta(minutes=interval_minutes(cfg) - 2):
             continue
         channel = bot.get_channel(int(cid))
         if channel is None or int(cid) in _scans_running:
@@ -82,8 +104,13 @@ async def run_due_autoscans(bot: discord.Client, now: datetime | None = None) ->
         _scans_running.add(int(cid))
         try:
             result = await run_scan(channel, bot.user)
-            if result.new_processed or result.flagged_messages:
-                await db.audit(summary(channel.name, result))
+            text = summary(channel.name, result)
+            if text:
+                report = bot.get_channel(int(cfg["report"])) if cfg.get("report") else None
+                if report is not None:
+                    await report.send(text, allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    await db.audit(text)
             ran += 1
         except Exception:
             logger.exception("Auto-scan of %s failed.", cid)
@@ -113,23 +140,36 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
     group = app_commands.Group(name="autoscan", description="Scan log channels automatically (Staff/NCO)")
 
-    @group.command(name="add", description="Scan a channel automatically every few hours")
-    @app_commands.describe(channel="Log channel to scan", hours="How often, in hours (default 6)")
+    @group.command(name="add", description="Scan a log channel automatically, as often as you choose")
+    @app_commands.describe(
+        channel="Log channel to scan",
+        every="How often to scan it",
+        report_channel="(Optional) Where to post results — defaults to the audit channel",
+    )
+    @app_commands.choices(every=[app_commands.Choice(name=label, value=mins) for label, mins in INTERVALS])
     async def autoscan_add(interaction: discord.Interaction, channel: discord.TextChannel,
-                           hours: app_commands.Range[int, 1, 48] = 6):
+                           every: app_commands.Choice[int],
+                           report_channel: discord.TextChannel | None = None):
         if not _staff(interaction):
             await interaction.response.send_message("❌ Only Staff or NCOs can change this.", ephemeral=True)
             return
         data = await load_autoscans()
-        data[str(channel.id)] = {"hours": hours, "last": data.get(str(channel.id), {}).get("last")}
+        entry = {"minutes": every.value, "last": data.get(str(channel.id), {}).get("last")}
+        if report_channel:
+            entry["report"] = str(report_channel.id)
+        data[str(channel.id)] = entry
         await save_autoscans(data)
         audit_on = bool(int(await db.get_setting(AUDIT_KEY, "0") or 0))
+        where = report_channel.mention if report_channel else ("the audit channel" if audit_on else None)
         await interaction.response.send_message(
-            f"🤖 {channel.mention} will be scanned every **{hours}h**."
-            + ("" if audit_on else "\n⚠️ No audit channel set — use `/setaudit` so you can see what auto-scans do."),
+            f"🤖 {channel.mention} will be scanned every **{every.name}**."
+            + (f" Results go to {where}." if where else
+               "\n⚠️ No report channel or audit channel set — add `report_channel`, or use `/setaudit`, "
+               "so you can see what it does."),
             ephemeral=True)
         await db.log_command(interaction.user.id, str(interaction.user), "autoscan",
-                             details=f"add #{channel.name} every {hours}h",
+                             details=f"add #{channel.name} every {every.name}"
+                                     + (f" → #{report_channel.name}" if report_channel else ""),
                              channel_name=getattr(interaction.channel, "name", ""))
 
     @group.command(name="remove", description="Stop scanning a channel automatically")
@@ -161,7 +201,8 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         lines = []
         for cid, cfg in data.items():
             last = f"<t:{int(datetime.fromisoformat(cfg['last']).timestamp())}:R>" if cfg.get("last") else "not yet"
-            lines.append(f"• <#{cid}> every **{cfg.get('hours', 6)}h** — last run {last}")
+            where = f"<#{cfg['report']}>" if cfg.get("report") else "audit channel"
+            lines.append(f"• <#{cid}> every **{interval_label(interval_minutes(cfg))}** → {where} — last run {last}")
         await interaction.response.send_message("🤖 **Auto-scans**\n" + "\n".join(lines), ephemeral=True)
 
     tree.add_command(group)

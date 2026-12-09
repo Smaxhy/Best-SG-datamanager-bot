@@ -365,6 +365,8 @@ async def run_scan(
     for state in messages.values():
         if state["new"] and not getattr(dm_user, "bot", False):
             await db.increment_dm_score(dm_user.id, str(dm_user), logs=1)
+        if state["flagged"] and not _reacted(state["message"], FLAG):
+            result.new_flags += 1
         await _mark(state["message"], FLAG if state["flagged"] else DONE, bot_member)
 
     result.players_updated = len(players_touched)
