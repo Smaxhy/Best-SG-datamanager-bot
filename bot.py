@@ -16,7 +16,7 @@ from discord import app_commands
 
 import config
 from services.database_service import init_db
-from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks
+from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -88,6 +88,7 @@ class DataManagerBot(discord.Client):
         sheetcheck.register(self.tree, self)
         fieldpromo.register(self.tree, self)
         sortranks.register(self.tree, self)
+        syncroles.register(self.tree, self)
 
         # Sync globally only
         await self.tree.sync()

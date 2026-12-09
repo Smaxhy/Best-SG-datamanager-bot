@@ -1,0 +1,255 @@
+"""Discord roles follow the sheet — only rank, unit and squad roles, never anything else."""
+
+from types import SimpleNamespace
+
+import discord
+import pytest
+from discord import app_commands
+
+from commands import fieldpromo, syncroles
+from services import role_service as rs
+from services import sheets_service as sheets
+from tests.fakes import ancillary_sheet, bastion_sheet, install_sheets, rook_sheet
+
+
+class Role:
+    def __init__(self, rid, name, position):
+        self.id, self.name, self.position = rid, name, position
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+    def __repr__(self):
+        return self.name
+
+
+NAMES = ["Recruit", "Private", "Private First Class", "Lance Corporal",
+         "Ancillary Company", "Rook Detachment", "Bastion Detachment",
+         "Charlie Squad", "Delta Squad", "Alpha Squad", "Bravo Squad",
+         "Rook Staff", "Ancillary Instructor", "Peacekeeper Squad", "Garrison Regiment"]
+
+
+class Member:
+    def __init__(self, mid, nick, roles, name=None):
+        self.id, self.display_name, self.name, self.global_name = mid, nick, name or f"user{mid}", None
+        self.roles, self.bot = list(roles), False
+
+    async def add_roles(self, *roles, reason=None):
+        self.roles += [r for r in roles if r not in self.roles]
+
+    async def remove_roles(self, *roles, reason=None):
+        self.roles = [r for r in self.roles if r not in roles]
+
+    def names(self):
+        return sorted(r.name for r in self.roles)
+
+
+class Guild:
+    def __init__(self, members, bot_position=100):
+        self.roles = [Role(i + 1, n, 10 + i) for i, n in enumerate(NAMES)]
+        self.by_name = {r.name: r for r in self.roles}
+        self.members = members
+        self.me = SimpleNamespace(top_role=Role(999, "Bot", bot_position))
+
+    def r(self, *names):
+        return [self.by_name[n] for n in names]
+
+
+def sheet(monkeypatch, rook=(), delta=(), bastion_alpha=(), anc=()):
+    return install_sheets(
+        monkeypatch,
+        rook_sheet(charlie=list(rook), delta=list(delta)),
+        bastion_sheet(alpha=list(bastion_alpha)),
+        ancillary_sheet(players=[list(p) + ["", ""] for p in anc]),
+    )
+
+
+# ── what someone should have ─────────────────────────────────────────
+
+def test_plan_for_each_place():
+    want, manage, _ = rs.plan_for([{"unit": "ANCILLARY", "squad": None, "rank": "RCT"}])
+    assert want == {"Recruit", "Ancillary Company"} and "Charlie Squad" in manage
+    want, _, _ = rs.plan_for([{"unit": "ROOK", "squad": "Delta", "rank": "PFC"}])
+    assert want == {"Rook Detachment", "Delta Squad", "Private First Class"}
+    want, manage, _ = rs.plan_for([{"unit": "ROOK", "squad": "Charlie", "rank": "SGT"}])
+    assert want == {"Rook Detachment", "Charlie Squad"} and "Private" not in manage   # unknown rank: hands off
+    assert rs.plan_for([]) == (set(), rs.MANAGED, None)                                 # left the sheet
+    assert "more than one tab" in rs.plan_for([{"unit": "ROOK", "squad": None, "rank": "PVT"},
+                                               {"unit": "ANCILLARY", "squad": None, "rank": "RCT"}])[2]
+
+
+# ── syncing ──────────────────────────────────────────────────────────
+
+async def test_promotion_swaps_rank_role_only(monkeypatch):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "Jessica Cruz", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "Jessica Cruz | Smaxhy", g.r("Private", "Rook Detachment", "Charlie Squad", "Rook Staff", "Garrison Regiment"))
+    g.members = [m]
+    lines = await rs.sync_players(g, ["Smaxhy"], "test")
+    assert m.names() == sorted(["Private First Class", "Rook Detachment", "Charlie Squad", "Rook Staff", "Garrison Regiment"])
+    assert lines == ["🎭 **Smaxhy** +Private First Class −Private"]
+
+
+async def test_ancillary_to_rook_delta(monkeypatch):
+    sheet(monkeypatch, delta=[["PVT", "Newbie", "N N", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(2, "Nora Vance | Newbie", g.r("Recruit", "Ancillary Company", "Ancillary Instructor"))
+    g.members = [m]
+    await rs.sync_players(g, ["Newbie"], "test")
+    assert m.names() == sorted(["Private", "Rook Detachment", "Delta Squad", "Ancillary Instructor"])
+
+
+async def test_new_recruit_gets_recruit_roles(monkeypatch):
+    sheet(monkeypatch, anc=[["RCT", "fresh", "F F", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(3, "Fresh Face | fresh", g.r("Garrison Regiment"))
+    g.members = [m]
+    await rs.sync_players(g, ["fresh"], "test")
+    assert m.names() == sorted(["Recruit", "Ancillary Company", "Garrison Regiment"])
+
+
+async def test_bastion_alpha(monkeypatch):
+    sheet(monkeypatch, bastion_alpha=[["LCPL", "boss", "B B", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(4, "B B | boss", [])
+    g.members = [m]
+    await rs.sync_players(g, ["boss"], "test")
+    assert m.names() == sorted(["Lance Corporal", "Bastion Detachment", "Alpha Squad"])
+
+
+async def test_deathlog_removes_only_managed_roles(monkeypatch):
+    sheet(monkeypatch)   # they're no longer on any sheet
+    g = Guild([])
+    m = Member(5, "Gone | ghost", g.r("Private", "Rook Detachment", "Charlie Squad", "Rook Staff", "Peacekeeper Squad"))
+    g.members = [m]
+    await rs.sync_players(g, ["ghost"], "test")
+    assert m.names() == ["Peacekeeper Squad", "Rook Staff"]
+
+
+async def test_unmatched_and_ambiguous_change_nothing(monkeypatch):
+    sheet(monkeypatch, rook=[["PVT", "twin", "T T", "0", "0", "0"], ["PVT", "nobody", "N N", "0", "0", "0"]])
+    g = Guild([])
+    a, b = Member(6, "A | twin", []), Member(7, "B | twin", [])
+    g.members = [a, b]
+    lines = await rs.sync_players(g, ["twin", "nobody"], "test")
+    assert a.roles == [] and b.roles == []
+    assert any("more than one Discord member" in l for l in lines)
+    assert any("**nobody** — not found in Discord" in l for l in lines)
+
+
+async def test_matches_by_discord_username_too(monkeypatch):
+    sheet(monkeypatch, rook=[["PVT", "Smaxhy", "J C", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(8, "Some Nickname", [], name="smaxhy")
+    g.members = [m]
+    await rs.sync_players(g, ["Smaxhy"], "test")
+    assert "Private" in m.names()
+
+
+async def test_lore_part_of_nickname_is_not_used_to_match(monkeypatch):
+    sheet(monkeypatch, rook=[["PVT", "Jessica", "J C", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(9, "Jessica Cruz | Smaxhy", [])
+    g.members = [m]
+    lines = await rs.sync_players(g, ["Jessica"], "test")
+    assert m.roles == [] and "not found in Discord" in lines[0]
+
+
+async def test_role_above_the_bot_is_reported_not_crashed(monkeypatch):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "J C", "0", "0", "0"]])
+    g = Guild([], bot_position=12)          # bot sits below "Private First Class" (12)
+    m = Member(10, "J | Smaxhy", [])
+    g.members = [m]
+    lines = await rs.sync_players(g, ["Smaxhy"], "test")
+    assert m.roles == []
+    assert lines == ["⚠️ **Smaxhy** — the bot's role is below Charlie Squad, Private First Class, "
+                     "Rook Detachment — move it higher"]
+
+
+async def test_conflicting_sheet_rows_change_nothing(monkeypatch):
+    sheet(monkeypatch, rook=[["PVT", "dupe", "D D", "0", "0", "0"]], anc=[["RCT", "dupe", "D D", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(11, "D | dupe", g.r("Recruit"))
+    g.members = [m]
+    lines = await rs.sync_players(g, ["dupe"], "test")
+    assert m.names() == ["Recruit"] and "more than one tab" in lines[0]
+
+
+# ── /syncroles ───────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _db(fresh_db):
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _staff(monkeypatch):
+    monkeypatch.setattr(syncroles.config, "STAFF_ROLE_ID", 11)
+    monkeypatch.setattr(syncroles.config, "NCO_ROLE_ID", 12)
+
+
+def _interaction(guild, role_id=11, uid=42):
+    sent, views = [], []
+
+    async def send(content=None, view=None, **kw):
+        sent.append(content if content is not None else kw.get("embed"))
+        views.append(view)
+
+    async def noop(**kw):
+        pass
+
+    edits = []
+
+    async def edit_message(**kw):
+        edits.append(kw)
+
+    return SimpleNamespace(
+        guild=guild, user=SimpleNamespace(id=uid, roles=[SimpleNamespace(id=role_id)], mention=f"<@{uid}>"),
+        response=SimpleNamespace(defer=noop, edit_message=edit_message, send_message=send),
+        followup=SimpleNamespace(send=send), channel=SimpleNamespace(name="cmds"),
+        message=SimpleNamespace(content="preview"), sent=sent, views=views, edits=edits,
+    )
+
+
+def _cb(module, name):
+    client = discord.Client(intents=discord.Intents.none())
+    tree = app_commands.CommandTree(client)
+    module.register(tree, client)
+    return tree.get_command(name).callback
+
+
+async def test_syncroles_previews_then_applies(monkeypatch):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "J C", "0", "0", "0"]], anc=[["RCT", "fresh", "F F", "0", "0", "0"]])
+    g = Guild([])
+    smax = Member(1, "J | Smaxhy", g.r("Private", "Rook Detachment", "Charlie Squad"))
+    fresh = Member(2, "F | fresh", g.r("Recruit", "Ancillary Company"))
+    g.members = [smax, fresh]
+
+    inter = _interaction(g)
+    await _cb(syncroles, "syncroles")(inter)
+    assert "nothing has changed yet" in inter.sent[0] and "**1** member to update" in inter.sent[0]
+    assert "Private" in smax.names()                             # not applied yet
+
+    press = _interaction(g)
+    await inter.views[-1].apply_button.callback(press)
+    assert "Private First Class" in smax.names() and "Private" not in smax.names()
+    assert "Updated roles for **1** member" in press.sent[-1]
+
+
+async def test_syncroles_is_staff_or_nco_only(monkeypatch):
+    sheet(monkeypatch)
+    inter = _interaction(Guild([]), role_id=7)
+    await _cb(syncroles, "syncroles")(inter)
+    assert "Only Staff or NCOs" in inter.sent[0]
+
+
+async def test_fieldpromo_updates_roles(monkeypatch):
+    monkeypatch.setattr(fieldpromo.config, "STAFF_ROLE_ID", 11)
+    sheet(monkeypatch, rook=[["PVT", "Smaxhy", "Jessica Cruz", "1", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "Jessica Cruz | Smaxhy", g.r("Private", "Rook Detachment", "Charlie Squad"))
+    g.members = [m]
+    inter = _interaction(g)
+    await _cb(fieldpromo, "fieldpromo")(inter, "Smaxhy", app_commands.Choice(name="PFC", value="PFC"))
+    assert "Private First Class" in m.names() and "Private" not in m.names()
+    assert "🎭 **Smaxhy** +Private First Class −Private" in inter.sent
