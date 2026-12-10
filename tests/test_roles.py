@@ -117,13 +117,55 @@ async def test_bastion_alpha(monkeypatch):
     assert m.names() == sorted(["Lance Corporal", "Bastion Detachment", "Alpha Squad"])
 
 
-async def test_deathlog_removes_only_managed_roles(monkeypatch):
-    sheet(monkeypatch)   # they're no longer on any sheet
+async def test_someone_not_on_the_three_tabs_keeps_every_role(monkeypatch):
+    # e.g. on Medical / Valkyrie, removed with /deathlog, or a name that doesn't line up
+    sheet(monkeypatch)
     g = Guild([])
     m = Member(5, "Gone | ghost", g.r("Private", "Rook Detachment", "Charlie Squad", "Rook Staff", "Peacekeeper Squad"))
     g.members = [m]
-    await rs.sync_players(g, ["ghost"], "test")
-    assert m.names() == ["Peacekeeper Squad", "Rook Staff"]
+    before = m.names()
+    assert await rs.sync_players(g, ["ghost"], "test") == []
+    assert m.names() == before
+
+
+async def test_a_sheet_that_fails_to_load_changes_nothing(monkeypatch):
+    sheet(monkeypatch, rook=[["PFC", "Smaxhy", "J C", "0", "0", "0"]])
+    g = Guild([])
+    m = Member(1, "J | Smaxhy", g.r("Private", "Rook Detachment", "Charlie Squad"))
+    g.members = [m]
+
+    async def flaky(cache=None, strict=True):
+        raise sheets.IncompleteRoster("couldn't read [D] BASTION: 503")
+
+    monkeypatch.setattr(sheets, "player_placements", flaky)
+    lines = await rs.sync_players(g, ["Smaxhy"], "test")
+    assert m.names() == ["Charlie Squad", "Private", "Rook Detachment"]
+    assert "not updated" in lines[0]
+
+
+async def test_a_missing_tab_counts_as_a_failed_load(monkeypatch):
+    install_sheets(monkeypatch, rook_sheet(charlie=[["PVT", "Smaxhy", "J C", "0", "0", "0"]]))
+    monkeypatch.setattr(sheets.config, "DETACHMENT_SHEETS", ["[D] ROOK", "[D] BASTION", "[C] ANCILLARY"])
+    with pytest.raises(sheets.IncompleteRoster):
+        await sheets.player_placements()
+
+
+async def test_never_strips_a_pile_of_roles_in_one_go(monkeypatch):
+    sheet(monkeypatch, anc=[["RCT", "odd", "O O", "0", "0", "0"]])
+    g = Guild([])
+    # Somehow has every rank and squad role — syncing would remove 7 at once
+    m = Member(1, "O | odd", g.r("Private", "Private First Class", "Lance Corporal",
+                                 "Charlie Squad", "Delta Squad", "Alpha Squad", "Bravo Squad"))
+    g.members = [m]
+    before = m.names()
+    lines = await rs.sync_players(g, ["odd"], "test")
+    assert m.names() == before and "would remove 7 roles" in lines[0]
+
+
+async def test_deathlog_never_touches_roles():
+    import inspect
+    from commands import deathlog
+    assert "role_service.report" not in inspect.getsource(deathlog)
 
 
 async def test_unmatched_and_ambiguous_change_nothing(monkeypatch):
