@@ -222,19 +222,31 @@ async def apply(change: RoleChange, reason: str) -> RoleChange:
     return change
 
 
-async def plan_changes(guild, usernames: list[str] | None = None,
-                       gentle: bool = False) -> tuple[list[RoleChange], list[str], list[str]]:
+async def plan_changes(guild, usernames: list[str] | None = None, gentle: bool = False,
+                       left_sheet: bool = False) -> tuple[list[RoleChange], list[str], list[str]]:
     """
     Work out role changes from the sheet. *usernames* = only these players
     (e.g. after a promotion); None = everyone on Ancillary, Rook and Bastion.
+
+    Someone not found on Ancillary / Rook / Bastion is left completely alone —
+    they may be on another tab (Medical, Valkyrie…) or the name may not line
+    up. (left_sheet=True would treat them as gone and take their managed roles;
+    no command uses it — /deathlog deliberately leaves roles alone.) If any of the three tabs
+    can't be read, this raises instead of guessing from a partial sheet.
     Returns (changes incl. problems, not in Discord, ambiguous).
     """
-    people = await sheets.player_placements()
+    people = await sheets.player_placements(strict=True)
     index = build_index(guild.members)
     if usernames is None:
         targets = [(p["username"], p["places"]) for p in people.values()]
     else:
-        targets = [(u, people.get(name_key(u), {}).get("places", [])) for u in dict.fromkeys(usernames)]
+        targets = []
+        for u in dict.fromkeys(usernames):
+            places = people.get(name_key(u), {}).get("places", [])
+            if places or left_sheet:
+                targets.append((u, places))
+            else:
+                logger.info("Role sync: %s isn't on Ancillary/Rook/Bastion — roles left alone.", u)
 
     changes, missing, ambiguous = [], [], []
     for username, places in targets:
@@ -248,17 +260,26 @@ async def plan_changes(guild, usernames: list[str] | None = None,
     return changes, missing, ambiguous
 
 
-async def sync_players(guild, usernames: list[str], reason: str) -> list[str]:
+MAX_REMOVALS = 2   # outside /deathlog: an old rank role + an old unit/squad role at most
+
+
+async def sync_players(guild, usernames: list[str], reason: str, left_sheet: bool = False) -> list[str]:
     """Bring these players' roles in line with the sheet now. Returns report lines."""
     if guild is None or not usernames:
         return []
     try:
-        changes, missing, ambiguous = await plan_changes(guild, usernames)
+        changes, missing, ambiguous = await plan_changes(guild, usernames, left_sheet=left_sheet)
     except Exception:
         logger.exception("Role sync failed for %s.", usernames)
         return ["⚠️ Discord roles not updated (something went wrong — check the logs, or run /syncroles)."]
     lines = []
     for change in changes:
+        # Safety net: a promotion / transfer swaps at most a rank role and a unit-or-squad
+        # role. Anything bigger outside /deathlog means something's off — don't do it.
+        if not left_sheet and len(change.remove) > MAX_REMOVALS + (1 if change.add else 0):
+            change.problem = (f"would remove {len(change.remove)} roles "
+                              f"({', '.join(r.name for r in change.remove)}) — not done, check /whois")
+            change.add, change.remove = [], []
         if change.changes:
             await apply(change, reason)
         if change.changes or change.problem:
@@ -268,7 +289,7 @@ async def sync_players(guild, usernames: list[str], reason: str) -> list[str]:
     return lines
 
 
-async def report(interaction, usernames: list[str], reason: str) -> None:
+async def report(interaction, usernames: list[str], reason: str, left_sheet: bool = False) -> None:
     """
     Sync roles after a command, quietly: nothing is posted in Discord (the
     command's own reply stays as it was). What changed, and anything that
@@ -276,7 +297,7 @@ async def report(interaction, usernames: list[str], reason: str) -> None:
     Never raises.
     """
     try:
-        for line in await sync_players(interaction.guild, usernames, reason):
+        for line in await sync_players(interaction.guild, usernames, reason, left_sheet=left_sheet):
             logger.info("Role sync (%s): %s", reason, line)
     except Exception:
         logger.exception("Role sync after command failed.")

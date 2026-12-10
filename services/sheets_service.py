@@ -982,7 +982,11 @@ def _yes(value) -> bool | None:
     return None
 
 
-async def roster(cache: SheetCache | None = None) -> list[dict]:
+class IncompleteRoster(RuntimeError):
+    """A Rook / Bastion / Ancillary tab couldn't be read — don't act on a partial picture."""
+
+
+async def roster(cache: SheetCache | None = None, strict: bool = False) -> list[dict]:
     """
     Everyone on Ancillary, Rook and Bastion, one dict per row:
     username, lore_name, sheet, unit, squad, rank, ep, tp, mp, exam, scouted.
@@ -995,10 +999,14 @@ async def roster(cache: SheetCache | None = None) -> list[dict]:
         unit = _unit_of(sheet_name)
         try:
             ws, all_values = await cache.read(sheet_name)
-        except Exception:
+        except Exception as exc:
             logger.exception("Could not read '%s' for the roster.", sheet_name)
+            if strict:
+                raise IncompleteRoster(f"couldn't read {sheet_name}: {exc}") from exc
             continue
         if ws is None or unit is None:
+            if strict and ws is None:
+                raise IncompleteRoster(f"no tab called {sheet_name}")
             continue
         sections = [sec for sec in _find_table_sections(all_values) if "EP" in sec["headers"]]
         squads = _squad_tables(all_values, sections, sheet_name) if unit != "ANCILLARY" else {}
@@ -1024,13 +1032,13 @@ async def roster(cache: SheetCache | None = None) -> list[dict]:
     return rows_out
 
 
-async def player_placements(cache: SheetCache | None = None) -> dict[str, dict]:
+async def player_placements(cache: SheetCache | None = None, strict: bool = True) -> dict[str, dict]:
     """
     Everyone on Ancillary, Rook and Bastion, grouped by player:
     {name_key(username): {"username": str, "places": [{"unit", "squad", "rank"}, ...]}}
     """
     people: dict[str, dict] = {}
-    for p in await roster(cache):
+    for p in await roster(cache, strict=strict):
         entry = people.setdefault(name_key(p["username"]), {"username": p["username"], "places": []})
         entry["places"].append({"unit": p["unit"], "squad": p["squad"], "rank": p["rank"]})
     return people
