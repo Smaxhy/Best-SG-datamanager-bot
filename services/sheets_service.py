@@ -657,7 +657,11 @@ async def update_player_stats(
 # ── Promotion helpers ────────────────────────────────────────────────
 
 # Rank order: index 0 = highest rank
-RANK_ORDER = {"LCPL": 0, "PFC": 1, "PVT": 2, "RCT": 3}
+RANK_ORDER = {"LCPL": 0, "PFC": 1, "PVT": 2, "RCT": 3}   # 0 = highest. Changed by /settings ranks.
+
+# Unit tabs (kept in rank order, role-synced) → short unit name. Changed by /settings unit_tabs.
+UNIT_TABS = {"[C] ANCILLARY": "ANCILLARY", "[D] ROOK": "ROOK", "[D] BASTION": "BASTION"}
+RECRUIT_TAB = ["[C] ANCILLARY"]   # one-item list so /settings can change it in place
 
 # Maps subdivision names to their USERNAME column index in each sheet
 SUBDIVISION_MAP = {
@@ -766,17 +770,14 @@ def _section_span(all_values: list[list[str]], section: dict) -> tuple[int, int]
 
 # ── Rank sorting (/sortranks, and automatically after rank changes) ────
 
-SORT_TABS = ("ROOK", "BASTION", "ANCIL")  # "ANCIL" also covers Ancilliary/Anciliary spellings
-
-
 def is_sortable_tab(sheet_name: str) -> bool:
-    """Only Rook, Bastion and Ancillary are kept in rank order."""
-    return any(key in sheet_name.upper() for key in SORT_TABS)
+    """Only the unit tabs (Rook, Bastion and Ancillary by default) are kept in rank order."""
+    return _unit_of(sheet_name) is not None
 
 
 def sortable_tabs() -> list[str]:
-    """The Rook, Bastion and Ancillary tabs — the only ones /sortranks and /repairsheet touch."""
-    return [t for t in config.DETACHMENT_SHEETS if is_sortable_tab(t)] or ["[D] ROOK", "[D] BASTION", "[C] ANCILLARY"]
+    """The unit tabs — the only ones /sortranks, /repairsheet and role syncing touch."""
+    return [t for t in config.DETACHMENT_SHEETS if is_sortable_tab(t)] or list(UNIT_TABS)
 
 
 def _sort_rank_key(value) -> int:
@@ -924,14 +925,25 @@ async def _sort_table_at(ws, header_row: int, username_col: int) -> str | None:
 # ── Where each player sits (for Discord role syncing) ────────────────
 
 def _unit_of(sheet_name: str) -> str | None:
-    up = sheet_name.upper()
-    if "ANCIL" in up:
-        return "ANCILLARY"
-    if "ROOK" in up:
-        return "ROOK"
-    if "BASTION" in up:
-        return "BASTION"
+    """The unit a tab belongs to ("ROOK", "ANCILLARY"…), or None if it isn't a unit tab."""
+    for tab, unit in UNIT_TABS.items():
+        if _tab_key(tab) == _tab_key(sheet_name):
+            return unit
+    for tab, unit in UNIT_TABS.items():
+        if _is_ancillary(tab) and _is_ancillary(sheet_name):
+            return unit
+        if _match_tab_title(tab, [sheet_name]) == sheet_name:
+            return unit
     return None
+
+
+def recruit_unit() -> str:
+    return _unit_of(RECRUIT_TAB[0]) or "ANCILLARY"
+
+
+def lowest_rank() -> str:
+    """The rank new players start at (RCT by default)."""
+    return max(RANK_ORDER, key=RANK_ORDER.get) if RANK_ORDER else "RCT"
 
 
 def _squad_tables(all_values: list[list], sections: list[dict], sheet_name: str) -> dict[tuple, str]:
@@ -1009,7 +1021,7 @@ async def roster(cache: SheetCache | None = None, strict: bool = False) -> list[
                 raise IncompleteRoster(f"no tab called {sheet_name}")
             continue
         sections = [sec for sec in _find_table_sections(all_values) if "EP" in sec["headers"]]
-        squads = _squad_tables(all_values, sections, sheet_name) if unit != "ANCILLARY" else {}
+        squads = _squad_tables(all_values, sections, sheet_name) if unit != recruit_unit() else {}
         for sec in sections:
             ucol = sec["username_col"]
             player_rows = [r for r, row in _section_rows(all_values, sec)
@@ -1020,8 +1032,8 @@ async def roster(cache: SheetCache | None = None, strict: bool = False) -> list[
                 row = all_values[r]
                 p = _build_player(row, sec["headers"], ws.title, r)
                 rank = str(row[rank_col]).strip().upper() if rank_col is not None and rank_col < len(row) else ""
-                if unit == "ANCILLARY" and not rank:
-                    rank = "RCT"
+                if unit == recruit_unit() and not rank:
+                    rank = lowest_rank()
                 rows_out.append({
                     "username": p.username, "lore_name": p.lore_name, "sheet": ws.title, "row": r + 1,
                     "unit": unit, "squad": squads.get((sec["header_row"], ucol)), "rank": rank or None,
@@ -1088,7 +1100,7 @@ def rank_step_problem(current_rank: str, new_rank: str, username: str) -> str | 
     why a promotion isn't a single step up, or None if it is. /fieldpromo
     skips this check.
     """
-    cur = (current_rank or "").strip().upper() or "RCT"
+    cur = (current_rank or "").strip().upper() or lowest_rank()
     new = new_rank.strip().upper()
     if new == cur:
         return f"ℹ️ **{username}** is already **{new}** — nothing to promote."
@@ -1433,7 +1445,7 @@ def _first_empty_row(all_values: list[list[str]], sections: list[dict]) -> tuple
 
 async def _find_empty_subdivision_row(sheet_name: str, subdivision: str):
     """Returns (worksheet, 1-based row number, section) or None."""
-    if not SUBDIVISION_MAP.get(sheet_name, {}).get(subdivision):
+    if subdivision not in SUBDIVISION_MAP.get(sheet_name, {}):
         return None
     ws = await _get_worksheet_safe(sheet_name)
     if ws is None:
@@ -1481,12 +1493,16 @@ async def _clear_player_row(player: PlayerRow) -> bool:
 
 
 def _is_ancillary(sheet_name: str) -> bool:
-    """Check if a sheet is the Ancillary sheet, however it's spelled (Ancillary, Ancilliary…)."""
-    return "ANCIL" in sheet_name.upper()
+    """Is this the recruit tab (Ancillary by default — "Ancilliary" etc. spellings too)?"""
+    recruit = RECRUIT_TAB[0]
+    if _tab_key(sheet_name) == _tab_key(recruit):
+        return True
+    return "ANCIL" in recruit.upper() and "ANCIL" in sheet_name.upper()
 
 
 def _is_rook_or_bastion(sheet_name: str) -> bool:
-    return "ROOK" in sheet_name.upper() or "BASTION" in sheet_name.upper()
+    """A tab with squads that players are promoted into (Rook / Bastion by default)."""
+    return _unit_of(sheet_name) is not None and not _is_ancillary(sheet_name)
 
 
 async def transfer_player(
@@ -1540,7 +1556,7 @@ async def _transfer_player_locked(
     # or go up exactly one rank; a Rook ↔ Bastion transfer keeps the rank.
     if not force:
         wanted = new_rank.strip().upper()
-        current_rank = (player.rank or "").strip().upper() or "RCT"
+        current_rank = (player.rank or "").strip().upper() or lowest_rank()
         if from_ancillary and to_rook_bastion and wanted != current_rank:
             if problem := rank_step_problem(current_rank, wanted, player.username):
                 raise ValueError(problem)

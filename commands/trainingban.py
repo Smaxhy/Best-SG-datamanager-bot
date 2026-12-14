@@ -7,9 +7,9 @@ Training ban:
   - Stores ban in DB with duration and reason
   - Auto-expires if duration is set
 
-Channel IDs:
-  - Training channel (hidden from banned players): 1475334069259735112
-  - Training ban log channel (notice posted here):  1475334069259735113
+Channels (set with /settings training_channel / training_log_channel):
+  - Training channel: hidden from banned players
+  - Training ban log channel: notice posted here
 """
 
 from __future__ import annotations
@@ -25,19 +25,11 @@ from services import database_service as db
 
 logger = logging.getLogger("bot.cmd.trainingban")
 
-TRAINING_CHANNEL_ID = 1475334069259735112
-TRAINING_BAN_LOG_CHANNEL_ID = 1475334069259735113
-
-
-STAFF_ROLE_ID = 1475334068265685143
-NCO_ROLE_ID = 1475334068265685146
-
-
 def _has_permission(interaction: discord.Interaction) -> bool:
     if interaction.guild is None:
         return False
     role_ids = {r.id for r in interaction.user.roles}
-    return STAFF_ROLE_ID in role_ids or NCO_ROLE_ID in role_ids
+    return config.STAFF_ROLE_ID in role_ids or config.NCO_ROLE_ID in role_ids
 
 
 def roblox_name(member) -> str:
@@ -52,8 +44,8 @@ async def expire_training_bans(bot: discord.Client) -> int:
     notice. Run every few minutes by the bot. Returns how many expired.
     """
     expired = await db.pop_expired_trainingbans()
-    channel = bot.get_channel(TRAINING_CHANNEL_ID)
-    log_channel = bot.get_channel(TRAINING_BAN_LOG_CHANNEL_ID)
+    channel = bot.get_channel(config.TRAINING_CHANNEL_ID)
+    log_channel = bot.get_channel(config.TRAINING_BAN_LOG_CHANNEL_ID)
     for ban in expired:
         if channel and ban.discord_id:
             try:
@@ -130,7 +122,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
             return
 
         # Hide training channel from this member
-        training_channel = bot.get_channel(TRAINING_CHANNEL_ID)
+        training_channel = bot.get_channel(config.TRAINING_CHANNEL_ID)
         if training_channel:
             try:
                 await training_channel.set_permissions(
@@ -173,7 +165,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         await interaction.followup.send(embed=embed)
 
         # Post notice in the training ban log channel
-        log_channel = bot.get_channel(TRAINING_BAN_LOG_CHANNEL_ID)
+        log_channel = bot.get_channel(config.TRAINING_BAN_LOG_CHANNEL_ID)
         if log_channel:
             try:
                 await log_channel.send(
@@ -211,7 +203,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
             return
 
         # Restore training channel access
-        training_channel = bot.get_channel(TRAINING_CHANNEL_ID)
+        training_channel = bot.get_channel(config.TRAINING_CHANNEL_ID)
         if training_channel:
             try:
                 await training_channel.set_permissions(
@@ -233,7 +225,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         )
 
         # Post notice in log channel
-        log_channel = bot.get_channel(TRAINING_BAN_LOG_CHANNEL_ID)
+        log_channel = bot.get_channel(config.TRAINING_BAN_LOG_CHANNEL_ID)
         if log_channel:
             try:
                 await log_channel.send(

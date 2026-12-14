@@ -21,11 +21,12 @@ from services import database_service as db
 from services import role_service
 from services import sheets_service as sheets
 
-UNIT_NAMES = {"ANCILLARY": "Ancillary", "ROOK": "Rook", "BASTION": "Bastion"}
+def _unit_name(unit: str) -> str:
+    return unit.title()
 
 
 def next_rank(rank: str | None) -> str | None:
-    cur = (rank or "RCT").upper()
+    cur = (rank or sheets.lowest_rank()).upper()
     if cur not in sheets.RANK_ORDER:
         return None
     return next((r for r, i in sheets.RANK_ORDER.items() if i == sheets.RANK_ORDER[cur] - 1), None)
@@ -47,7 +48,8 @@ def eligibility(p: dict) -> tuple[str, str, list[str]] | None:
     if short:
         return nxt, "short", short
     missing = []
-    if nxt == "PVT":
+    first_promotion = next((r for r, i in sheets.RANK_ORDER.items() if i == len(sheets.RANK_ORDER) - 2), None)
+    if nxt == first_promotion:
         if p.get("exam") is not True:
             missing.append("exam" if p.get("exam") is False else "exam (not on sheet — check)")
         if p.get("scouted") is not True:
@@ -56,7 +58,7 @@ def eligibility(p: dict) -> tuple[str, str, list[str]] | None:
 
 
 def _where(p: dict) -> str:
-    return UNIT_NAMES.get(p["unit"], p["sheet"]) + (f" {p['squad']}" if p.get("squad") else "")
+    return _unit_name(p["unit"]) + (f" {p['squad']}" if p.get("squad") else "")
 
 
 def _as_utc(when: datetime) -> datetime:
@@ -82,7 +84,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
                 locked += 1
                 continue
             nxt, status, missing = result
-            line = f"• **{p['username']}** ({_where(p)}) {p['rank'] or 'RCT'} → **{nxt}** · EP {p['ep']} TP {p['tp']} MP {p['mp']}"
+            line = f"• **{p['username']}** ({_where(p)}) {p['rank'] or sheets.lowest_rank()} → **{nxt}** · EP {p['ep']} TP {p['tp']} MP {p['mp']}"
             if status == "ready":
                 ready.append(line)
             else:

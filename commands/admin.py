@@ -223,7 +223,8 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         if not _staff(interaction):
             await interaction.response.send_message("❌ Only Staff or NCOs can change this.", ephemeral=True)
             return
-        await db.set_setting(AUDIT_KEY, str(channel.id) if channel else None)
+        from services import settings_service
+        await settings_service.save("audit_channel", str(channel.id) if channel else None)
         await interaction.response.send_message(
             f"📝 Audit log will be posted in {channel.mention}." if channel else "📝 Audit log turned off.",
             ephemeral=True)

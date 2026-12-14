@@ -15,6 +15,7 @@ import discord
 from discord import app_commands
 
 import config
+from commands import choices
 from services import sheets_service as sheets
 from services import database_service as db
 from services import role_service
@@ -31,7 +32,6 @@ def _has_permission(interaction: discord.Interaction) -> bool:
     )
 
 
-PROMOTION_CHANNEL_ID = 1511781917693972601
 
 
 async def _blocked_by_ranklock(interaction: discord.Interaction, typed: str, player) -> bool:
@@ -62,22 +62,9 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         subdivision="(Transfer only) Which squadron",
     )
     @app_commands.choices(
-        rank=[
-            app_commands.Choice(name="RCT", value="RCT"),
-            app_commands.Choice(name="PVT", value="PVT"),
-            app_commands.Choice(name="PFC", value="PFC"),
-            app_commands.Choice(name="LCPL", value="LCPL"),
-        ],
-        detachment=[
-            app_commands.Choice(name="Rook", value="[D] ROOK"),
-            app_commands.Choice(name="Bastion", value="[D] BASTION"),
-        ],
-        subdivision=[
-            app_commands.Choice(name="Charlie (Rook left)", value="Charlie"),
-            app_commands.Choice(name="Delta (Rook right)", value="Delta"),
-            app_commands.Choice(name="Alpha (Bastion left)", value="Alpha"),
-            app_commands.Choice(name="Bravo (Bastion right)", value="Bravo"),
-        ],
+        rank=choices.rank_choices(),
+        detachment=choices.detachment_choices(),
+        subdivision=choices.squad_choices(choices.squad_tabs()),
     )
     async def promote_command(
         interaction: discord.Interaction,
@@ -109,11 +96,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
         # Validate subdivision matches detachment
         if detachment and subdivision:
-            valid_combos = {
-                "[D] ROOK": {"Charlie", "Delta"},
-                "[D] BASTION": {"Alpha", "Bravo"},
-            }
-            if subdivision.value not in valid_combos.get(detachment.value, set()):
+            if subdivision.value not in choices.squads_of(detachment.value):
                 await interaction.response.send_message(
                     f"❌ **{subdivision.name}** doesn't belong to **{detachment.name}**.",
                     ephemeral=True,
@@ -193,9 +176,9 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
             # Announce in promotions channel (clean, no points or subdivision detail)
             try:
-                announce_ch = bot.get_channel(PROMOTION_CHANNEL_ID)
+                announce_ch = bot.get_channel(config.PROMOTION_CHANNEL_ID)
                 if announce_ch:
-                    old_rank = result['old_rank'] or "RCT"
+                    old_rank = result['old_rank'] or sheets.lowest_rank()
                     new_rank = result['new_rank']
                     source = player.sheet_name
 
@@ -255,7 +238,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
             # Announce in promotions channel
             try:
-                announce_ch = bot.get_channel(PROMOTION_CHANNEL_ID)
+                announce_ch = bot.get_channel(config.PROMOTION_CHANNEL_ID)
                 if announce_ch:
                     await announce_ch.send(
                         f"⬆️ **{player.username}** ({player.lore_name}) promoted "

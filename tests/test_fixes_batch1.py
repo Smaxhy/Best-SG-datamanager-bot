@@ -212,7 +212,7 @@ async def test_expired_ban_gives_the_channel_back():
         async def send(self, text, **kw):
             posted.append(text)
 
-    chans = {trainingban.TRAINING_CHANNEL_ID: Chan(), trainingban.TRAINING_BAN_LOG_CHANNEL_ID: Chan()}
+    chans = {config.TRAINING_CHANNEL_ID: Chan(), config.TRAINING_BAN_LOG_CHANNEL_ID: Chan()}
     bot = SimpleNamespace(get_channel=lambda i: chans.get(i))
     assert await trainingban.expire_training_bans(bot) == 1   # …and access is restored
     assert restored == [(55, None)] and "expired" in posted[0]

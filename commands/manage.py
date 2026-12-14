@@ -14,7 +14,7 @@ from services import database_service as db
 from services import sheets_service as sheets
 
 
-STAFF_NCO_ROLES = {1475334068265685143, 1475334068265685146}
+
 
 
 def _has_staff_permission(interaction: discord.Interaction) -> bool:
@@ -22,7 +22,7 @@ def _has_staff_permission(interaction: discord.Interaction) -> bool:
     if interaction.guild is None:
         return False
     role_ids = {r.id for r in interaction.user.roles}
-    return bool(role_ids & STAFF_NCO_ROLES)
+    return bool(role_ids & {config.STAFF_ROLE_ID, config.NCO_ROLE_ID})
 
 
 def _has_permission(interaction: discord.Interaction) -> bool:

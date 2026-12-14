@@ -52,7 +52,7 @@ def plan_for(places: list[dict]) -> tuple[set[str], set[str], str | None]:
     manage = set(UNIT_ROLES.values())
 
     squads = {p["squad"] for p in places if p["squad"]}
-    if unit == "ANCILLARY":
+    if unit == sheets.recruit_unit():
         manage |= set(SQUAD_ROLES.values())          # recruits have no squad
     elif len(squads) == 1:
         want.add(SQUAD_ROLES[squads.pop()])
