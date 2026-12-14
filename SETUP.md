@@ -5,7 +5,7 @@ Google Sheet and its own memory. All copies run the **same code**, so a fix or n
 feature reaches every server at once when it's pushed to `main`.
 
 Everything that differs between servers (sheet, tabs, ranks, squads, roles, channels,
-which commands are on) is changed from Discord with **`/settings`**. Only **NCOs and
+which commands are on, the bot's name and picture) is set up from Discord with **`/setup`**. Only **NCOs and
 server admins** (Manage Server or Administrator) can change settings.
 
 It takes about 15 minutes. You need access to Discord's Developer Portal, the Google
@@ -56,34 +56,31 @@ Sheet, and Railway.
    leaderboard across updates.
 4. Deploy. When the bot shows online in Discord, it's running.
 
-## 4. Set it up from Discord
+## 4. Set it up from Discord: `/setup`
 
-Run **`/settings view`** to see every setting and what it's set to now. The defaults are
-the original server's setup. Change what's different with **`/settings set`**, and use
-**`/settings reset`** to go back to a default.
+Run **`/setup`**. It opens a control panel (only you can see it), with one button per part.
+Each line shows ✅ once it's set up for this server, or ⚪ while it's still the original
+server's default.
 
-| Setting | What it is | Example |
-|---|---|---|
-| `spreadsheet_id` | The Google Sheet | `1AbC…xyz` |
-| `player_tabs` | Every tab players can be on (exact names, comma-separated) | `Recruits, Alpha Company, Bravo Company, Command` |
-| `recruit_tab` | Where new people are added (no squads, everyone the lowest rank) | `Recruits` |
-| `unit_tabs` | Tabs kept in rank order and role-synced, each with its Discord role | `Recruits=Recruit Corps; Alpha Company=Alpha Co` |
-| `squads` | Squads on each tab | `Alpha Company=Red,Blue; Bravo Company=Gold,Black` |
-| `squad_role_format` | Discord role name for a squad | `{squad} Squad` |
-| `ranks` | Ranks from **lowest** to highest | `TRN, PTE, LCPL, CPL` |
-| `rank_requirements` | Points needed to reach each rank (EP/TP/MP) | `PTE=4/1/0; LCPL=9/4/0; CPL=10/6/2` |
-| `first_promotion_note` | Extra requirement shown for the first promotion | `Scouted + Exam (verify manually)` |
-| `rank_roles` | Discord role for each rank | `TRN=Trainee; PTE=Private` |
-| `data_manager_role` / `staff_role` / `nco_role` | Who counts as DM / Staff / NCO (mention the role) | `@Data Manager` |
-| `promotion_channel` | Where promotions are announced | `#promotions` |
-| `training_channel` / `training_log_channel` | Hidden from training-banned people / where bans are posted | `#training` |
-| `audit_channel` | Where every bot change and auto-scan result goes | `#bot-audit` |
-| `scan_hours` | How far back `/scan` looks | `48` |
-| `scan_channels` | Only these channels can be scanned (empty = any) | `#rook-logs, #bastion-logs` |
-| `disabled_commands` | Commands switched off in this server | `say, purge, trainingban` |
+| Button | What you do |
+|---|---|
+| 📄 **Google Sheet** | Paste the sheet's link. The bot checks it can open it and says if it still needs sharing. |
+| 🗂️ **Tabs** | Tick the sheet's real tabs: which have players, which one recruits go on, which are units. |
+| 👥 **Staff roles** | Pick the Data Manager, Staff and NCO roles from Discord's role picker. |
+| 📢 **Channels** | Pick the promotions, training, training-ban and audit channels. |
+| 🎖️ **Ranks** | Ranks (lowest first), the points to reach each, and each rank's Discord role. |
+| 🪖 **Squads & unit roles** | Squads on each tab, each unit's Discord role, and how squad roles are named. |
+| 🔕 **Commands on/off** | Tick commands to switch off in this server. |
+| 🤖 **Bot profile** | The bot's name, profile picture and About me **in this server**, plus its status and activity (e.g. `watching: the logs`). |
 
-Changing `ranks`, the tabs, `squads` or `disabled_commands` updates the commands'
-dropdowns straight away. Give Discord a minute, or press Ctrl+R, to see them.
+Text boxes start filled with the current value, so you only change what's different.
+To upload the bot's picture straight from your computer, use **`/setup avatar:`** and attach the image.
+
+Everything is also available as plain commands: **`/settings view`**, **`/settings set`**
+and **`/settings reset`**.
+
+Changing ranks, tabs, squads or commands updates the commands' dropdowns straight away.
+Give Discord a minute, or press Ctrl+R, to see them.
 
 ### What the sheet needs
 

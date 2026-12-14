@@ -17,8 +17,8 @@ from discord.ext import tasks
 
 import config
 from services.database_service import init_db
-from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles, insights, undoscan, admin, settings as settings_cmd
-from services import settings_service
+from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles, insights, undoscan, admin, settings as settings_cmd, setup as setup_cmd
+from services import profile_service, settings_service
 
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -41,7 +41,7 @@ intents.members = True           # needed to resolve member roles
 
 COMMAND_MODULES = [scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge,
                    trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles,
-                   insights, undoscan, admin, settings_cmd]
+                   insights, undoscan, admin, settings_cmd, setup_cmd]
 
 
 class HomeServerTree(app_commands.CommandTree):
@@ -136,6 +136,8 @@ class DataManagerBot(discord.Client):
         logger.info("Commands rebuilt after a settings change.")
 
     async def on_ready(self) -> None:
+        # Status / activity aren't remembered by Discord — set them on every connect
+        await profile_service.apply_presence(self)
         # Remember which server this copy of the bot belongs to
         if not config.HOME_SERVER_ID and len(self.guilds) == 1:
             await settings_service.save("server_id", str(self.guilds[0].id))
