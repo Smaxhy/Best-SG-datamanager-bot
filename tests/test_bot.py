@@ -68,7 +68,8 @@ def test_error_handler_is_installed(client):
 
 async def test_guild_commands_cleared_only_once(client, monkeypatch):
     synced = []
-    guild = SimpleNamespace(name="SG")
+    guild = SimpleNamespace(name="SG", id=123)
+    monkeypatch.setattr(bot.config, "HOME_SERVER_ID", 123)   # already set up
     monkeypatch.setattr(type(client), "guilds", property(lambda self: [guild]))
     monkeypatch.setattr(type(client), "user", property(lambda self: SimpleNamespace(id=1, __str__=lambda s: "bot")))
     monkeypatch.setattr(client.tree, "clear_commands", lambda guild: None)

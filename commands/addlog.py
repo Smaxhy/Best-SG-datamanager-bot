@@ -13,6 +13,7 @@ import discord
 from discord import app_commands
 
 import config
+from commands import choices
 from services import sheets_service as sheets
 from services import database_service as db
 from services import role_service
@@ -37,41 +38,19 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
         lorename="The player's lore name (first and last)",
         sheet="Which sheet to add them to",
         subdivision="(Rook/Bastion/Valkyrie only) Which subdivision",
-        rank="Rank to assign (default RCT)",
+        rank="Rank to assign (default: the lowest rank)",
         device_status="(Device Wielders only) Device status",
         sourced_by="(Device Wielders only) Who sourced the device",
     )
-    @app_commands.choices(sheet=[
-        app_commands.Choice(name="Ancillary", value="[C] ANCILLARY"),
-        app_commands.Choice(name="Rook", value="[D] ROOK"),
-        app_commands.Choice(name="Bastion", value="[D] BASTION"),
-        app_commands.Choice(name="Valkyrie", value="[U] VALKYRIE"),
-        app_commands.Choice(name="Medical", value="[U] MEDICAL"),
-        app_commands.Choice(name="Research", value="[U] RESEARCH"),
-        app_commands.Choice(name="Cannoneer", value="[U] CANNONEER"),
-        app_commands.Choice(name="Peacekeeper", value="[S] PEACEKEEPER"),
-        app_commands.Choice(name="Device Wielders", value="DEVICE WIELDERS"),
-    ])
-    @app_commands.choices(subdivision=[
-        app_commands.Choice(name="Charlie (Rook left)", value="Charlie"),
-        app_commands.Choice(name="Delta (Rook right)", value="Delta"),
-        app_commands.Choice(name="Alpha (Bastion left)", value="Alpha"),
-        app_commands.Choice(name="Bravo (Bastion right)", value="Bravo"),
-        app_commands.Choice(name="Aether (Valkyrie)", value="Aether"),
-        app_commands.Choice(name="Helios (Valkyrie)", value="Helios"),
-    ])
+    @app_commands.choices(sheet=choices.sheet_choices())
+    @app_commands.choices(subdivision=choices.squad_choices())
     @app_commands.choices(device_status=[
         app_commands.Choice(name="Active", value="Active"),
         app_commands.Choice(name="Inactive", value="Inactive"),
         app_commands.Choice(name="Pending", value="Pending"),
         app_commands.Choice(name="Revoked", value="Revoked"),
     ])
-    @app_commands.choices(rank=[
-        app_commands.Choice(name="RCT", value="RCT"),
-        app_commands.Choice(name="PVT", value="PVT"),
-        app_commands.Choice(name="PFC", value="PFC"),
-        app_commands.Choice(name="LCPL", value="LCPL"),
-    ])
+    @app_commands.choices(rank=choices.rank_choices())
     async def addlog_command(
         interaction: discord.Interaction,
         username: str,
@@ -101,45 +80,28 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
 
         is_device = sheet.value == "DEVICE WIELDERS"
 
-        # Rook/Bastion/Valkyrie require a subdivision
-        needs_sub = sheet.value in ("[D] ROOK", "[D] BASTION", "[U] VALKYRIE")
-        if needs_sub and subdivision is None:
+        # Tabs with squads (Rook/Bastion/Valkyrie by default) need one
+        squads = choices.squads_of(sheet.value)
+        if squads and subdivision is None:
             await interaction.response.send_message(
-                f"❌ **{sheet.name}** requires a subdivision.",
+                f"❌ **{sheet.name}** requires a subdivision ({', '.join(sorted(squads))}).",
                 ephemeral=True,
             )
             return
 
-        if subdivision and not needs_sub:
+        if subdivision and not squads:
             await interaction.response.send_message(
                 f"❌ **{sheet.name}** doesn't have subdivisions — leave that option empty.",
                 ephemeral=True,
             )
             return
 
-        # Validate subdivision matches sheet
-        if subdivision:
-            rook_subs = ("Charlie", "Delta")
-            bastion_subs = ("Alpha", "Bravo")
-            valkyrie_subs = ("Aether", "Helios")
-            if sheet.value == "[D] ROOK" and subdivision.value not in rook_subs:
-                await interaction.response.send_message(
-                    f"❌ Rook only has Charlie or Delta, not {subdivision.name}.",
-                    ephemeral=True,
-                )
-                return
-            if sheet.value == "[D] BASTION" and subdivision.value not in bastion_subs:
-                await interaction.response.send_message(
-                    f"❌ Bastion only has Alpha or Bravo, not {subdivision.name}.",
-                    ephemeral=True,
-                )
-                return
-            if sheet.value == "[U] VALKYRIE" and subdivision.value not in valkyrie_subs:
-                await interaction.response.send_message(
-                    f"❌ Valkyrie only has Aether or Helios, not {subdivision.name}.",
-                    ephemeral=True,
-                )
-                return
+        if subdivision and subdivision.value not in squads:
+            await interaction.response.send_message(
+                f"❌ {sheet.name} only has {' or '.join(sorted(squads))}, not {subdivision.name}.",
+                ephemeral=True,
+            )
+            return
 
         await interaction.response.defer()
 
@@ -157,7 +119,7 @@ def register(tree: app_commands.CommandTree, bot: discord.Client) -> None:
                 lore_name=lorename,
                 sheet_name=sheet.value,
                 subdivision=subdivision.value if subdivision else None,
-                rank=rank.value if rank else "RCT",
+                rank=rank.value if rank else sheets.lowest_rank(),
                 extra_fields=extra_fields,
             )
         except sheets.PlayerAlreadyExists as exc:

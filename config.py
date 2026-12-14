@@ -44,6 +44,13 @@ _DEFAULT_SHEETS = (
 _SHEETS_RAW = (os.getenv("PLAYER_SHEETS") or "").strip() or _DEFAULT_SHEETS
 DETACHMENT_SHEETS: list[str] = [s.strip() for s in _SHEETS_RAW.split(",") if s.strip()]
 
+# ── Channels and switches (changeable per bot with /settings) ────────
+PROMOTION_CHANNEL_ID = _int_env("PROMOTION_CHANNEL_ID", 1511781917693972601)
+TRAINING_CHANNEL_ID = _int_env("TRAINING_CHANNEL_ID", 1475334069259735112)
+TRAINING_BAN_LOG_CHANNEL_ID = _int_env("TRAINING_BAN_LOG_CHANNEL_ID", 1475334069259735113)
+DISABLED_COMMANDS: set[str] = set()
+HOME_SERVER_ID = 0   # the server this bot belongs to; 0 = not set yet
+
 # ── Scan settings ────────────────────────────────────────────────────
 SCAN_HOURS = _int_env("SCAN_HOURS", 48)
 
