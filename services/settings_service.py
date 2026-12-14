@@ -90,7 +90,15 @@ SPECS = [
     Spec("disabled_commands", "list", "Commands switched off in this server, comma-separated (e.g. say, purge)",
          lambda: "", rebuild=True),
     Spec("server_id", "int", "The server this bot belongs to (set automatically; 0 = any)", lambda: "0"),
+    Spec("bot_nickname", "text", "The bot's name in this server (empty = its normal name)", lambda: ""),
+    Spec("bot_avatar_url", "text", "Link to the bot's profile picture in this server", lambda: ""),
+    Spec("bot_bio", "text", "The bot's About me in this server", lambda: ""),
+    Spec("bot_status", "text", "online, idle, dnd (do not disturb) or invisible", lambda: "online"),
+    Spec("bot_activity", "text", "What it shows it's doing, e.g. 'watching: the logs', 'playing: Roblox', "
+         "'custom: Counting points' (empty = nothing)", lambda: ""),
 ]
+PROFILE_KEYS = {"bot_nickname", "bot_avatar_url", "bot_bio"}
+PRESENCE_KEYS = {"bot_status", "bot_activity"}
 BY_KEY = {s.key: s for s in SPECS}
 
 _values: dict[str, str] = {}   # raw text saved in the database
@@ -151,6 +159,12 @@ def validate(key: str, raw: str) -> str | None:
         return "List at least two ranks, lowest first."
     if spec.kind in ("map", "squads", "reqs") and raw.strip() and not value:
         return f"Couldn't read that. Format: {spec.help.split('Format: ')[-1]}"
+    if key == "bot_status" and raw.strip().lower() not in ("online", "idle", "dnd", "invisible"):
+        return "Status must be online, idle, dnd or invisible."
+    if key == "bot_avatar_url" and raw.strip() and not raw.strip().lower().startswith(("http://", "https://")):
+        return "Paste a link starting with https:// (or upload with /setup → Bot profile)."
+    if key == "bot_nickname" and len(raw.strip()) > 32:
+        return "Nicknames can be at most 32 characters."
     return None
 
 
