@@ -20,6 +20,9 @@ async def fresh_db():
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
+    from commands import admin
+    admin.forget_cache()
+    db.forget_ban_expiry()
     yield
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

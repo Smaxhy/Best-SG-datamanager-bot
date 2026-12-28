@@ -67,8 +67,13 @@ for _prefix in ("postgres://", "postgresql://"):
         break
 
 
+BACKUP_DB_NOTE = ""   # set when the main database refused and the bot fell back to its own file
+
+
 def storage_status() -> tuple[bool, str]:
     """(survives redeploys?, plain description) — shown by /sheetcheck and logged at start-up."""
+    if BACKUP_DB_NOTE:
+        return False, BACKUP_DB_NOTE
     if DATABASE_URL.startswith("postgresql"):
         return True, "Postgres database — survives redeploys ✅"
     on_railway = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"))

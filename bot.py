@@ -16,7 +16,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 import config
-from services.database_service import init_db
+from services.database_service import DatabaseUnavailable, init_db
 from commands import scan, stats, leaderboard, promote, say, listscan, logs, manage, deathlog, examcheck, purge, trainingban, addlog, fix, repairsheet, sheetcheck, fieldpromo, sortranks, syncroles, insights, undoscan, admin, settings as settings_cmd, setup as setup_cmd
 from services import profile_service, settings_service
 
@@ -165,7 +165,11 @@ def main() -> None:
         logger.warning("GOOGLE_SPREADSHEET_ID is not set — set the sheet with /settings set spreadsheet_id.")
 
     bot = DataManagerBot()
-    bot.run(config.DISCORD_TOKEN, log_handler=None)
+    try:
+        bot.run(config.DISCORD_TOKEN, log_handler=None)
+    except DatabaseUnavailable as exc:
+        logger.critical("%s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
