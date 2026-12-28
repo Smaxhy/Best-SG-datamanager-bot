@@ -46,15 +46,31 @@ def _staff(interaction: discord.Interaction) -> bool:
     return config.STAFF_ROLE_ID in role_ids or config.NCO_ROLE_ID in role_ids
 
 
+# The auto-scan list, kept in memory after the first read. The 5-minute check reads
+# this copy, so the database is only woken up when an auto-scan is actually due —
+# free database plans (e.g. Neon) charge for every minute the database is awake.
+_autoscan_cache: dict | None = None
+
+
+def forget_cache() -> None:
+    global _autoscan_cache
+    _autoscan_cache = None
+
+
 async def load_autoscans() -> dict[str, dict]:
-    try:
-        return json.loads(await db.get_setting(AUTOSCAN_KEY, "{}")) or {}
-    except ValueError:
-        return {}
+    global _autoscan_cache
+    if _autoscan_cache is None:
+        try:
+            _autoscan_cache = json.loads(await db.get_setting(AUTOSCAN_KEY, "{}")) or {}
+        except ValueError:
+            _autoscan_cache = {}
+    return json.loads(json.dumps(_autoscan_cache))   # a copy: callers may change it
 
 
 async def save_autoscans(data: dict) -> None:
+    global _autoscan_cache
     await db.set_setting(AUTOSCAN_KEY, json.dumps(data) if data else None)
+    _autoscan_cache = json.loads(json.dumps(data or {}))
 
 
 def install_audit_hook(bot: discord.Client) -> None:

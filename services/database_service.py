@@ -39,11 +39,62 @@ engine = create_async_engine(config.DATABASE_URL, **_engine_kwargs(config.DATABA
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
-async def init_db() -> None:
-    """Create tables if they don't exist."""
-    async with engine.begin() as conn:
+class DatabaseUnavailable(RuntimeError):
+    pass
+
+
+async def _create_tables(eng) -> None:
+    async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    logger.info("Database tables initialised.")
+
+
+async def init_db(attempts: int = 3, wait: float = 10) -> None:
+    """
+    Create tables if they don't exist. If the main database (DATABASE_URL)
+    refuses — e.g. a free Postgres plan that ran out of quota — the bot
+    switches to its own SQLite file (on the Railway volume if there is one)
+    so it still starts, and says so loudly in the log and in /sheetcheck.
+    """
+    import asyncio
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            await _create_tables(engine)
+            logger.info("Database tables initialised.")
+            return
+        except Exception as exc:
+            last = exc
+            logger.error("Can't reach the database (try %d of %d): %s", attempt, attempts, exc)
+            if attempt < attempts:
+                await asyncio.sleep(wait)
+    reason = str(getattr(last, "orig", None) or last)
+    if config.DATABASE_URL.startswith("sqlite"):
+        raise DatabaseUnavailable(f"The bot can't start: its database file can't be opened: {reason}") from last
+    await _use_backup_database(reason)
+
+
+async def _use_backup_database(reason: str) -> None:
+    """Switch every database call to the bot's own SQLite file."""
+    import os
+    global engine, async_session
+    url = config._DEFAULT_DB
+    path = make_url(url).database
+    if path and os.path.dirname(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    backup = create_async_engine(url, **_engine_kwargs(url))
+    try:
+        await _create_tables(backup)
+    except Exception as exc:
+        raise DatabaseUnavailable(f"The main database refused ({reason}) and the backup file failed too: {exc}") \
+            from exc
+    engine = backup
+    async_session = async_sessionmaker(backup, class_=AsyncSession, expire_on_commit=False)
+    hint = " (its free plan has run out — it resets monthly)" if "quota" in reason.lower() else ""
+    config.DATABASE_URL = url
+    config.BACKUP_DB_NOTE = (f"⚠️ Running on the bot's backup database: the main database refused{hint}: {reason}. "
+                             "Rank locks, training bans, settings and the leaderboard start fresh until the main "
+                             "database works again. ✅ ticks still stop logs being counted twice.")
+    logger.error("%s", config.BACKUP_DB_NOTE)
 
 
 # ── Duplicate detection ──────────────────────────────────────────────
@@ -573,6 +624,16 @@ def _ban_keys(stored: str) -> set[str]:
     return keys
 
 
+# When the next training ban runs out, so the 5-minute check only queries the
+# database when one actually expires. "unknown" = read it from the database once.
+_next_ban_expiry: object = "unknown"
+
+
+def forget_ban_expiry() -> None:
+    global _next_ban_expiry
+    _next_ban_expiry = "unknown"
+
+
 async def trainingban_player(
     username: str,
     banned_by_id: int,
@@ -593,6 +654,7 @@ async def trainingban_player(
                 await session.delete(ban)
         await session.flush()
         expires = datetime.now(timezone.utc) + timedelta(hours=hours) if hours else None
+        forget_ban_expiry()
         session.add(TrainingBan(
             username=username.strip().lower(),
             discord_id=discord_id,
@@ -615,6 +677,7 @@ async def trainingunban_player(username: str, discord_id: int | None = None) -> 
         for ban in hits:
             await session.delete(ban)
         await session.commit()
+        forget_ban_expiry()
         return bool(hits)
 
 
@@ -638,10 +701,17 @@ async def get_all_trainingbans() -> list[TrainingBan]:
 
 async def pop_expired_trainingbans() -> list[TrainingBan]:
     """Delete and return bans whose time is up (the caller restores channel access)."""
+    global _next_ban_expiry
+    if _next_ban_expiry is None:
+        return []                                    # no timed bans at all
+    if _next_ban_expiry != "unknown" and not _is_expired(_next_ban_expiry):
+        return []                                    # nothing due yet — leave the database asleep
     async with async_session() as session:
         bans = list((await session.execute(select(TrainingBan))).scalars().all())
         expired = [b for b in bans if _is_expired(b.expires_at)]
         for ban in expired:
             await session.delete(ban)
         await session.commit()
+        upcoming = [b.expires_at for b in bans if b.expires_at and b not in expired]
+        _next_ban_expiry = min(upcoming, key=lambda t: t.replace(tzinfo=None)) if upcoming else None
         return expired
